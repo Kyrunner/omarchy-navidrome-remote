@@ -16,6 +16,7 @@
 #    "user":"...","password":"...",
 #    "controllers":[{"player":"KodiNavidrome","type":"kodi",
 #                    "url":"http://host:8080","user":"...","password":"..."}]}
+# public_url must be https; url may be http only for a private/loopback host.
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

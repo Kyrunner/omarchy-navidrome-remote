@@ -20,6 +20,8 @@ import urllib.request
 # not stall the whole widget waiting to time out.
 LIVENESS_TIMEOUT = 2.0
 COMMAND_TIMEOUT = 8.0
+# A JSON-RPC reply is a few hundred bytes; never read an unbounded one.
+MAX_REPLY_BYTES = 1024 * 1024
 
 
 def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
@@ -34,7 +36,10 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
         ctl["url"].rstrip("/") + "/jsonrpc", data=json.dumps(body).encode(), headers=headers
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+        data = r.read(MAX_REPLY_BYTES + 1)
+    if len(data) > MAX_REPLY_BYTES:
+        raise ValueError("reply is over the byte cap")
+    return json.loads(data)
 
 
 def active_audio_player(ctl, timeout=COMMAND_TIMEOUT):

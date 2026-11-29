@@ -22,6 +22,8 @@ COVER_DIR = os.path.join(subsonic.STATE_DIR, "covers")
 STARRED_FILE = os.path.join(subsonic.STATE_DIR, "starred.json")
 
 COVER_CACHE_MAX = 100
+# Per-file size is capped by subsonic.MAX_COVER_BYTES; this caps the folder.
+COVER_CACHE_MAX_BYTES = 32 * 1024 * 1024
 # getNowPlaying does not report starred state, so it needs a second call per
 # track. Re-checking at most this often keeps the heart honest when a track is
 # starred elsewhere, without doubling the request rate of the whole widget.
@@ -55,25 +57,38 @@ def cover_path(base, cfg, cover_id, timeout):
             subsonic.build_url(base, cfg["user"], cfg["password"], "getCoverArt",
                                "id=%s&size=300" % urllib.parse.quote(cover_id)),
             timeout,
+            subsonic.MAX_COVER_BYTES,   # read cap: an oversized answer is dropped, never written
         )
+        if not looks_like_image(data):
+            return ""
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
             f.write(data)
         os.replace(tmp, path)
-        prune(COVER_DIR, ".img", COVER_CACHE_MAX)
+        prune(COVER_DIR, ".img", COVER_CACHE_MAX, COVER_CACHE_MAX_BYTES)
         return path
     except Exception:
         return ""  # art is decoration; never let it sink the poll
 
 
-def prune(directory, suffix, keep):
+def looks_like_image(data):
+    """JPEG, PNG, GIF or WebP by magic number. Anything else is not cached."""
+    return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
+            or data[:6] in (b"GIF87a", b"GIF89a")
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+
+
+def prune(directory, suffix, keep, keep_bytes=None):
+    """Oldest files go first, until both the file count and the total size fit."""
     try:
         files = [os.path.join(directory, f) for f in os.listdir(directory) if f.endswith(suffix)]
-        if len(files) <= keep:
-            return
         files.sort(key=lambda p: os.path.getmtime(p))
-        for p in files[: len(files) - keep]:
+        sizes = {p: os.path.getsize(p) for p in files}
+        total = sum(sizes.values())
+        while files and (len(files) > keep or (keep_bytes is not None and total > keep_bytes)):
+            p = files.pop(0)
             os.unlink(p)
+            total -= sizes[p]
     except Exception:
         pass
 
@@ -107,8 +122,8 @@ def main():
         cfg = subsonic.load_config()
     except FileNotFoundError:
         die("not configured")
-    except ValueError:
-        die("bad config")
+    except ValueError as e:
+        die(str(e) or "bad config")
 
     try:
         which, base, timeout, body = subsonic.pick_endpoint(cfg)
@@ -135,7 +150,7 @@ def main():
             # single most confusing thing this widget does.
             control_error = ("No remote control for %s — its state comes from the "
                              "client's last report, so a pause may still show as playing" % player)
-        elif which == "public" and is_private_host(ctl.get("url", "")):
+        elif which == "public" and subsonic.is_private_host(ctl.get("url", "")):
             # Inferred, not probed: if the poll itself had to leave the LAN, a
             # controller on a private address is unreachable by definition. Costs
             # no request and cannot be wrong in the direction that matters.
@@ -212,17 +227,6 @@ def main():
     sessions.sort(key=lambda s: (s["paused"], -s["position_ms"]))
 
     print(json.dumps({"ok": True, "endpoint": which, "sessions": sessions}))
-
-
-def is_private_host(url):
-    host = urllib.parse.urlparse(url).hostname or ""
-    if host in ("localhost", "127.0.0.1", "::1"):
-        return True
-    parts = host.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
-        a, b = int(parts[0]), int(parts[1])
-        return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
-    return host.endswith(".local")
 
 
 if __name__ == "__main__":

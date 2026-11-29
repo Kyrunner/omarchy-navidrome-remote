@@ -102,6 +102,7 @@ Panel {
           border.color: root.background
 
           Text {
+            textFormat: Text.PlainText
             id: badgeText
             anchors.centerIn: parent
             text: nd.faulted ? "!" : String(nd.count)
@@ -160,6 +161,7 @@ Panel {
           RowLayout {
             Layout.fillWidth: true
             Text {
+              textFormat: Text.PlainText
               Layout.fillWidth: true
               text: "Navidrome"
               color: root.foreground
@@ -171,6 +173,7 @@ Panel {
             // LAN-only clients cannot be controlled, so the UI should say where
             // it is talking rather than leave that a mystery.
             Text {
+              textFormat: Text.PlainText
               visible: nd.endpoint === "public"
               text: "remote"
               color: root.dim
@@ -180,6 +183,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: nd.faulted
             text: "Not available — " + nd.error + (nd.stale ? " (showing last known)" : "")
@@ -189,6 +193,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: nd.faulted && nd.error === "not configured"
             text: "Create ~/.config/omarchy-navidrome/config.json with url, user and password."
@@ -199,6 +204,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: nd.ok && nd.count === 0
             text: "Nothing playing on any device."
@@ -207,6 +213,7 @@ Panel {
           }
 
           Text {
+            textFormat: Text.PlainText
             Layout.fillWidth: true
             visible: nd.actionError !== ""
             text: "Command failed — " + nd.actionError
@@ -249,6 +256,7 @@ Panel {
                   // built by the backend against the PUBLIC address, so a click
                   // still works away from home where a LAN link would not load.
                   Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: modelData.title
                     color: titleMouse.containsMouse && modelData.web_url ? root.accent : root.foreground
@@ -270,6 +278,7 @@ Panel {
                     }
                   }
                   Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     visible: !!modelData.artist
                     text: modelData.artist + (modelData.album ? " · " + modelData.album : "")
@@ -279,6 +288,7 @@ Panel {
                     elide: Text.ElideRight
                   }
                   Text {
+                    textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: modelData.player + (modelData.paused ? " · paused" : "")
                     color: root.dim
@@ -315,6 +325,7 @@ Panel {
                 spacing: Style.space(6)
 
                 Text {
+                  textFormat: Text.PlainText
                   text: root.fmtTime(root.livePos(modelData)) + " / " + root.fmtTime(modelData.duration_sec)
                   color: root.dim
                   font.family: root.fontFamily
@@ -371,6 +382,7 @@ Panel {
 
               // Why the buttons are dead, stated rather than left to be guessed.
               Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 visible: !modelData.controllable
                 text: modelData.control_error || ""
@@ -381,6 +393,7 @@ Panel {
               }
 
               Text {
+                textFormat: Text.PlainText
                 Layout.fillWidth: true
                 visible: parent.busy
                 text: "working…"

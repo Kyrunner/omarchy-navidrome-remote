@@ -37,8 +37,8 @@ def main():
         cfg = subsonic.load_config()
     except FileNotFoundError:
         out(False, error="not configured")
-    except ValueError:
-        out(False, error="bad config")
+    except ValueError as e:
+        out(False, error=str(e) or "bad config")
 
     try:
         which, base, timeout, _ = subsonic.pick_endpoint(cfg, probe="ping")

@@ -23,6 +23,7 @@ Item {
   readonly property bool faulted: readiness.faulted
                                   || svc.error === "not configured"
                                   || svc.error === "bad config"
+                                  || svc.error.indexOf("must be https") >= 0
 
   // Seconds since the last authoritative poll. The panel adds this to a
   // session's position so the progress bar creeps every second instead of

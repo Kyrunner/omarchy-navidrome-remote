@@ -40,8 +40,8 @@ Create `~/.config/omarchy-navidrome/config.json`:
 
 | Key | Meaning |
 |-----|---------|
-| `url` | LAN address, polled all day. Keep this local — see below. |
-| `public_url` | Optional. Used only when the LAN address is unreachable, so the widget keeps working away from home. |
+| `url` | LAN address, polled all day. Keep this local — see below. Plain `http://` is accepted here only for a private or loopback host; anything else must be `https://`. |
+| `public_url` | Optional. Used only when the LAN address is unreachable, so the widget keeps working away from home. **Must be `https://`** — a plain HTTP address is refused. |
 | `user` / `password` | Navidrome login. Sent as Subsonic token auth (`md5(password + salt)`, fresh salt per request), never as the password itself. |
 | `controllers` | Optional. One entry per client you want to control. |
 
@@ -106,6 +106,27 @@ tooltip flags it as stale. If it has nothing yet — the usual case at boot, sin
 the bar starts before WiFi associates — it shows nothing at all. Only 45s of
 *continuous* failure earns the red `!`, marks the popup itself last-known, and
 one good poll clears it.
+
+## Security
+
+- **Credentials and HTTPS.** Every request carries your user name, a fresh salt
+  and `md5(password + salt)` in its query string. Over plain HTTP those can be
+  read in transit and the password guessed offline, so `public_url` must be
+  `https://`, and `url` may be `http://` only when its host is a private or
+  loopback address (the LAN-only setting). Any other address is rejected when
+  the config is loaded and the widget reports it, e.g. `public_url must be https`.
+  A redirect is followed only to HTTPS or within the same scheme and host.
+- **Bounded reads.** API answers are read up to 1 MiB and cover art up to 2 MiB;
+  a larger answer is dropped before it is parsed or written. Cached covers must
+  look like an image (JPEG, PNG, GIF, WebP), and the cache is capped at 100
+  files and 32 MiB, oldest evicted first. Replies from a controlled client are
+  capped at 1 MiB.
+- **Plain text only.** Titles, artists, albums, player names and error text come
+  from a server or client, so every `Text` element sets
+  `textFormat: Text.PlainText`; nothing is ever interpreted as markup.
+
+Tests: `python3 network-safety.test.py`, `bash plain-text.test.sh`,
+`node Readiness.test.js`.
 
 ## Two endpoints, and why the order matters
 

@@ -59,6 +59,10 @@ edge running Traefik + geoblock + CrowdSec + rate limiting, that is a steady
 drum on your own defences, and the reward for tripping them is your own IP
 getting banned. The LAN path is therefore the default, not merely the fast one.
 
+`public_url` must be HTTPS, and `url` may be plain HTTP only for a private or
+loopback host: every request carries the user name, salt and token in its query
+string, so they are never sent in clear outside the LAN.
+
 `public_url` exists so the widget keeps working away from home, where it backs
 off to a 20s poll — still responsive enough to track song changes, far below any
 sane rate limit. The **retry** cadence follows the endpoint too: a failing poll
@@ -102,7 +106,9 @@ into `~/.local/state/omarchy-navidrome/covers/` and hands QML a plain file path.
 
 This keeps Subsonic credentials out of QML entirely — the alternative is
 embedding an auth token in an `Image.source` URL — and means the art is not
-re-fetched on every poll. The cache is capped at 100 files, evicted oldest-first.
+re-fetched on every poll. One cover is read up to 2 MiB and must look like an
+image, or it is dropped unwritten; the cache is capped at 100 files and 32 MiB,
+evicted oldest-first.
 
 ## Bar states
 

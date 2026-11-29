@@ -6,10 +6,12 @@ media client over that client's own protocol, not to Navidrome.
 """
 
 import hashlib
+import ipaddress
 import json
 import os
 import random
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -27,6 +29,16 @@ ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
 PUBLIC_STICKY_SEC = 600
 LAN_TIMEOUT = 2.5
 PUBLIC_TIMEOUT = 10
+
+# Hard ceilings on what is read from the network. The server is not trusted to be
+# honest about size: a response is read at most one byte past its cap and thrown
+# away whole if it is larger, before anything is parsed or written to disk.
+MAX_JSON_BYTES = 1024 * 1024        # a now-playing list or one song is a few KB
+MAX_COVER_BYTES = 2 * 1024 * 1024   # one 300 px cover is typically well under 200 KB
+
+
+class TooLarge(Exception):
+    """A response went past its byte cap."""
 
 
 class AuthError(Exception):
@@ -54,12 +66,58 @@ def save_json(path, data):
         pass  # state is a convenience; losing it must never break a call
 
 
+# Loopback, RFC 1918, link-local, carrier-grade NAT (overlay VPNs) and IPv6 ULA.
+# Spelled out rather than ipaddress.is_private, which also covers ranges that
+# are not a home network (documentation, benchmarking, reserved).
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10")]
+
+
+def is_private_host(url):
+    """True when the URL's host is on this machine or a private network."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return (host == "localhost" or "." not in host
+                or host.endswith((".local", ".lan", ".home.arpa", ".internal")))
+    return any(ip.version == net.version and ip in net for net in PRIVATE_NETS)
+
+
+def check_url(url, key, lan_only):
+    """Refuse an address that would put the credentials on the wire in clear.
+
+    Every request carries the user name, a salt and md5(password + salt) in its
+    query string. Over plain HTTP anyone on the path can read them and guess the
+    password offline, and can change the answers. So HTTPS is required, with one
+    exception: `url`, the LAN-only setting, may be plain HTTP while its host is a
+    private or loopback address. `public_url` is always HTTPS.
+    """
+    parts = urllib.parse.urlparse(url if isinstance(url, str) else "")
+    if parts.scheme == "https" and parts.hostname:
+        return
+    if parts.scheme == "http" and parts.hostname and lan_only and is_private_host(url):
+        return
+    if lan_only:
+        raise ValueError("%s must be https unless it is a private LAN address" % key)
+    raise ValueError("%s must be https" % key)
+
+
 def load_config():
     cfg = load_json(CONFIG, None)
     if cfg is None:
         raise FileNotFoundError("not configured")
+    if not isinstance(cfg, dict):
+        raise ValueError("bad config")
     if not cfg.get("user") or not cfg.get("password") or not (cfg.get("url") or cfg.get("public_url")):
         raise ValueError("bad config")
+    if cfg.get("url"):
+        check_url(cfg["url"], "url", lan_only=True)
+    if cfg.get("public_url"):
+        check_url(cfg["public_url"], "public_url", lan_only=False)
     return cfg
 
 
@@ -77,13 +135,37 @@ def build_url(base, user, password, endpoint, extra=""):
     return "%s/rest/%s?%s%s" % (base.rstrip("/"), endpoint, q, ("&" + extra) if extra else "")
 
 
-def raw(url, timeout):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return r.read()
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect re-sends the credentials in the query string, so it may only
+    go to HTTPS, or stay on the same scheme and host it started on."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlparse(req.full_url), urllib.parse.urlparse(newurl)
+        if new.scheme == "https" or (new.scheme, new.netloc) == (old.scheme, old.netloc):
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        raise urllib.error.HTTPError(newurl, code, "refused redirect to plain HTTP", headers, fp)
+
+
+_opener = urllib.request.build_opener(_SafeRedirect)
+
+
+def raw(url, timeout, limit=MAX_JSON_BYTES):
+    """GET url and return at most `limit` bytes; anything larger raises TooLarge."""
+    with _opener.open(url, timeout=timeout) as r:
+        try:
+            declared = int(r.headers.get("Content-Length") or 0)
+        except ValueError:
+            declared = 0
+        if declared > limit:
+            raise TooLarge("response of %d bytes is over the %d byte cap" % (declared, limit))
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise TooLarge("response is over the %d byte cap" % limit)
+    return data
 
 
 def call(base, cfg, endpoint, extra="", timeout=10):
-    body = json.loads(raw(build_url(base, cfg["user"], cfg["password"], endpoint, extra), timeout))
+    body = json.loads(raw(build_url(base, cfg["user"], cfg["password"], endpoint, extra), timeout, MAX_JSON_BYTES))
     body = body["subsonic-response"]
     if body.get("status") != "ok":
         err = body.get("error") or {}
