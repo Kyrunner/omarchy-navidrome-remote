@@ -129,6 +129,8 @@ def main():
         which, base, timeout, body = subsonic.pick_endpoint(cfg)
     except subsonic.AuthError:
         die("auth failed")
+    except subsonic.EndpointRefused as e:
+        die(str(e))
     except Exception:
         die("unreachable")
 

@@ -16,6 +16,8 @@ import base64
 import json
 import urllib.request
 
+import subsonic
+
 # Short on purpose: liveness is checked on every poll, and a sleeping Kodi must
 # not stall the whole widget waiting to time out.
 LIVENESS_TIMEOUT = 2.0
@@ -24,7 +26,22 @@ COMMAND_TIMEOUT = 8.0
 MAX_REPLY_BYTES = 1024 * 1024
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Never replay Basic-auth credentials onto a redirect target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(
+    subsonic._HttpsOnlyProxyHandler, subsonic._PrivateHTTPHandler, _NoRedirects
+)
+
+
 def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
+    base = str(ctl.get("url") or "").rstrip("/")
+    subsonic.check_url(base, "controller url", lan_only=True)
+    url = base + "/jsonrpc"
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
     if params:
         body["params"] = params
@@ -33,9 +50,11 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
         cred = "%s:%s" % (ctl.get("user", ""), ctl.get("password", ""))
         headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
     req = urllib.request.Request(
-        ctl["url"].rstrip("/") + "/jsonrpc", data=json.dumps(body).encode(), headers=headers
+        url, data=json.dumps(body).encode(), headers=headers
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _OPENER.open(req, timeout=timeout) as r:
+        if r.geturl() != url:
+            raise subsonic.EndpointRefused("redirected")
         data = r.read(MAX_REPLY_BYTES + 1)
     if len(data) > MAX_REPLY_BYTES:
         raise ValueError("reply is over the byte cap")

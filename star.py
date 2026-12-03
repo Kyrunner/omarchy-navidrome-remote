@@ -45,6 +45,8 @@ def main():
         subsonic.call(base, cfg, action, "id=%s" % urllib.parse.quote(song_id), timeout=timeout)
     except subsonic.AuthError:
         out(False, error="auth failed")
+    except subsonic.EndpointRefused as e:
+        out(False, error=str(e))
     except Exception:
         out(False, error="unreachable")
 

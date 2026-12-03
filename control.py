@@ -14,6 +14,7 @@ import sys
 import urllib.error
 
 import kodi
+import subsonic
 
 CONFIG = os.environ.get("OMARCHY_NAVIDROME_CONFIG") or os.path.expanduser(
     "~/.config/omarchy-navidrome/config.json"
@@ -46,6 +47,8 @@ def main():
 
     try:
         kodi.control(ctl, action)
+    except subsonic.EndpointRefused as e:
+        out(False, error=str(e))
     except urllib.error.HTTPError as e:
         out(False, error="auth failed" if e.code in (401, 403) else "http %d" % e.code)
     except RuntimeError as e:

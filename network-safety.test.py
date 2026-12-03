@@ -15,6 +15,7 @@ Uses only a throwaway server on 127.0.0.1 and a temp directory.
 import http.server
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -25,6 +26,7 @@ sys.path.insert(0, HERE)
 TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_STATE_HOME"] = TMP.name
 os.environ["OMARCHY_NAVIDROME_CONFIG"] = os.path.join(TMP.name, "config.json")
+import kodi      # noqa: E402
 import poll      # noqa: E402
 import subsonic  # noqa: E402
 
@@ -81,29 +83,83 @@ class HttpsRule(unittest.TestCase):
         write_config(public_url="https://music.example.com")
         self.assertEqual(subsonic.load_config()["public_url"], "https://music.example.com")
 
-    def test_lan_url_may_be_http_only_on_a_private_host(self):
+    def test_lan_url_literal_ips_and_schemes(self):
         for ok in ("http://127.0.0.1:4533", "http://localhost:4533", "http://10.0.0.5:4533",
                    "http://172.16.4.4", "http://192.168.50.2:4533", "http://musicbox:4533",
                    "http://musicbox.local:4533", "http://[::1]:4533", "https://music.example.com"):
             write_config(url=ok)
             self.assertEqual(subsonic.load_config()["url"], ok)
-        for bad in ("http://music.example.com", "http://203.0.113.9:4533", "http://8.8.8.8",
-                    "http://172.32.0.1", "file:///etc/passwd", "musicbox:4533"):
+        for bad in ("http://203.0.113.9:4533", "http://8.8.8.8", "http://172.32.0.1",
+                    "http://0.0.0.0:4533", "http://[::ffff:8.8.8.8]:4533",
+                    "file:///etc/passwd", "musicbox:4533"):
             write_config(url=bad)
-            with self.assertRaises(ValueError, msg=bad) as cm:
+            with self.assertRaises(subsonic.EndpointRefused, msg=bad) as cm:
                 subsonic.load_config()
-            self.assertIn("url must be https unless it is a private LAN address", str(cm.exception))
+            self.assertIn("url must be https unless it is a private or loopback address", str(cm.exception))
 
-    def test_redirect_to_another_http_host_is_refused(self):
+    def test_connection_enforces_private_boundary_regardless_of_hostname_spelling(self):
+        port = SERVER.server_address[1]
+        orig = socket.getaddrinfo
+        Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+        try:
+            # LAN-looking hostnames resolving to a public IP must be refused BEFORE connecting.
+            for name in ("musicbox", "musicbox.local", "localhost", "music.example.com"):
+                socket.getaddrinfo = lambda h, p, *a, **kw: [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))
+                ]
+                with self.assertRaises(subsonic.EndpointRefused, msg=name):
+                    subsonic.call("http://%s:%d" % (name, port), {"user": "u", "password": "p"}, "ping", timeout=2)
+
+            # Mixed private + public DNS answers must be refused.
+            socket.getaddrinfo = lambda h, p, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port)),
+            ]
+            with self.assertRaises(subsonic.EndpointRefused):
+                subsonic.call("http://musicbox.local:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
+
+            # IPv4-mapped IPv6 public address must be refused.
+            socket.getaddrinfo = lambda h, p, *a, **kw: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:8.8.8.8", port, 0, 0)),
+            ]
+            with self.assertRaises(subsonic.EndpointRefused):
+                subsonic.call("http://musicbox.local:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
+
+            # A hostname resolving solely to loopback connects to the verified IP and succeeds.
+            socket.getaddrinfo = lambda h, p, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+            ]
+            body = subsonic.call("http://musicbox.local:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
+            self.assertEqual(body["status"], "ok")
+        finally:
+            socket.getaddrinfo = orig
+
+    def test_redirect_to_another_host_is_refused(self):
         Handler.routes["/rest/hop"] = (302, {"Location": "http://localhost:%d/rest/ok" % SERVER.server_address[1]}, b"")
+        Handler.routes["/rest/hop_https"] = (302, {"Location": "https://evil.example.com/rest/ok"}, b"")
         Handler.routes["/rest/ok"] = (200, {}, b"{}")
         with self.assertRaises(Exception):
             subsonic.raw(BASE + "/rest/hop", 5)
+        with self.assertRaises(Exception):
+            subsonic.raw(BASE + "/rest/hop_https", 5)
 
     def test_redirect_on_the_same_host_still_works(self):
         Handler.routes["/rest/hop2"] = (302, {"Location": BASE + "/rest/ok"}, b"")
         Handler.routes["/rest/ok"] = (200, {}, b"{}")
         self.assertEqual(subsonic.raw(BASE + "/rest/hop2", 5), b"{}")
+
+    def test_kodi_controller_enforces_private_boundary(self):
+        with self.assertRaises(subsonic.EndpointRefused):
+            kodi.rpc({"url": "http://203.0.113.5:8080", "user": "u", "password": "p"}, "Player.GetActivePlayers", timeout=2)
+        orig = socket.getaddrinfo
+        try:
+            socket.getaddrinfo = lambda h, p, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", 8080))
+            ]
+            with self.assertRaises(subsonic.EndpointRefused):
+                kodi.rpc({"url": "http://kodi.local:8080", "user": "u", "password": "p"}, "Player.GetActivePlayers", timeout=2)
+        finally:
+            socket.getaddrinfo = orig
 
 
 class ReadCaps(unittest.TestCase):
