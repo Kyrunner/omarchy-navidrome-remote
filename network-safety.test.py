@@ -12,6 +12,7 @@
 
 Uses only a throwaway server on 127.0.0.1 and a temp directory.
 """
+import http.client
 import http.server
 import json
 import os
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -137,16 +139,31 @@ class HttpsRule(unittest.TestCase):
     def test_redirect_to_another_host_is_refused(self):
         Handler.routes["/rest/hop"] = (302, {"Location": "http://localhost:%d/rest/ok" % SERVER.server_address[1]}, b"")
         Handler.routes["/rest/hop_https"] = (302, {"Location": "https://evil.example.com/rest/ok"}, b"")
+        Handler.routes["/rest/hop_proto_rel"] = (302, {"Location": "//evil.example.com/rest/ok"}, b"")
+        Handler.routes["/rest/hop_port"] = (302, {"Location": "http://127.0.0.1:%d/rest/ok" % (SERVER.server_address[1] + 1)}, b"")
+        Handler.routes["/rest/hop_userinfo"] = (302, {"Location": "https://user@127.0.0.1/rest/ok"}, b"")
+        Handler.routes["/rest/hop_file"] = (302, {"Location": "file:///etc/passwd"}, b"")
         Handler.routes["/rest/ok"] = (200, {}, b"{}")
-        with self.assertRaises(Exception):
-            subsonic.raw(BASE + "/rest/hop", 5)
-        with self.assertRaises(Exception):
-            subsonic.raw(BASE + "/rest/hop_https", 5)
+        for path in ("/rest/hop", "/rest/hop_https", "/rest/hop_proto_rel",
+                     "/rest/hop_port", "/rest/hop_userinfo", "/rest/hop_file"):
+            with self.assertRaises(urllib.error.HTTPError, msg=path):
+                subsonic.raw(BASE + path, 5)
+        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/rest/ping", "http://music.example.com/rest/ping"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "http://127.0.0.1:99999/b"))
+        self.assertTrue(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1/b"))
 
     def test_redirect_on_the_same_host_still_works(self):
         Handler.routes["/rest/hop2"] = (302, {"Location": BASE + "/rest/ok"}, b"")
+        Handler.routes["/rest/hop_rel"] = (301, {"Location": "/rest/ok"}, b"")
         Handler.routes["/rest/ok"] = (200, {}, b"{}")
         self.assertEqual(subsonic.raw(BASE + "/rest/hop2", 5), b"{}")
+        self.assertEqual(subsonic.raw(BASE + "/rest/hop_rel", 5), b"{}")
+
+    def test_redirect_loop_is_capped(self):
+        Handler.routes["/rest/loop"] = (302, {"Location": "/rest/loop"}, b"")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            subsonic.raw(BASE + "/rest/loop", 5)
+        self.assertIn("too many redirects", str(cm.exception))
 
     def test_kodi_controller_enforces_private_boundary(self):
         with self.assertRaises(subsonic.EndpointRefused):
@@ -187,6 +204,88 @@ class ReadCaps(unittest.TestCase):
         Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
         self.assertEqual(subsonic.call(BASE, {"user": "u", "password": "p"}, "ping", timeout=5)["status"], "ok")
 
+    def test_redirect_intermediate_body_is_never_read(self):
+        # Raw server sends 302 headers claiming a 100 MiB body and withholds the
+        # body until the test finishes. If the client tried to drain the 302
+        # body (urllib's default HTTPRedirectHandler behaviour), it would hang
+        # and time out instead of closing the hop immediately.
+        release = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(5)
+
+        def handle(conn):
+            with conn:
+                try:
+                    req = conn.recv(4096)
+                    if b"GET /hop " in req:
+                        conn.sendall(
+                            b"HTTP/1.1 302 Found\r\n"
+                            b"Location: /ok\r\n"
+                            b"Content-Length: 104857600\r\n"
+                            b"\r\n"
+                        )
+                        release.wait(5)
+                    else:
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                except OSError:
+                    pass
+
+        def serve():
+            try:
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+            except OSError:
+                pass
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        read_statuses = []
+        orig_read = http.client.HTTPResponse.read
+
+        def spy_read(resp, amt=None):
+            read_statuses.append(resp.status)
+            return orig_read(resp, amt)
+
+        http.client.HTTPResponse.read = spy_read
+        try:
+            body = subsonic.raw("http://127.0.0.1:%d/hop" % port, timeout=2, limit=4096)
+            self.assertEqual(body, b"{}")
+            self.assertEqual(read_statuses, [200])
+        finally:
+            http.client.HTTPResponse.read = orig_read
+            release.set()
+            srv.close()
+            t.join(timeout=2)
+
+    def test_redirect_streaming_oversized_intermediate_body_is_not_drained(self):
+        # Undeclared (close-delimited) multi-MiB 302 body must never be read
+        # before following the redirect, and the final cap still applies.
+        Handler.routes["/rest/hop_huge"] = (302, {"Location": "/rest/ok_after"}, b"x" * (4 * 1024 * 1024))
+        Handler.routes["/rest/ok_after"] = (200, {}, b"{}")
+        Handler.routes["/rest/hop_big_final"] = (302, {"Location": "/rest/big_final"}, b"x" * 100000)
+        Handler.routes["/rest/big_final"] = (200, {}, b"x" * 5000)
+
+        read_statuses = []
+        orig_read = http.client.HTTPResponse.read
+
+        def spy_read(resp, amt=None):
+            read_statuses.append((resp.status, amt))
+            return orig_read(resp, amt)
+
+        http.client.HTTPResponse.read = spy_read
+        try:
+            self.assertEqual(subsonic.raw(BASE + "/rest/hop_huge", 5, limit=4096), b"{}")
+            self.assertEqual(read_statuses, [(200, 4097)])
+            read_statuses.clear()
+            with self.assertRaises(subsonic.TooLarge):
+                subsonic.raw(BASE + "/rest/hop_big_final", 5, limit=4096)
+            self.assertEqual(read_statuses, [(200, 4097)])
+        finally:
+            http.client.HTTPResponse.read = orig_read
+
 
 class CoverCache(unittest.TestCase):
     cfg = {"user": "u", "password": "p"}
@@ -199,6 +298,24 @@ class CoverCache(unittest.TestCase):
         Handler.routes["/rest/getCoverArt"] = (200, {}, PNG + b"x" * subsonic.MAX_COVER_BYTES)
         self.assertEqual(poll.cover_path(BASE, self.cfg, "big", 5), "")
         self.assertEqual(os.listdir(poll.COVER_DIR) if os.path.isdir(poll.COVER_DIR) else [], [])
+
+    def test_redirected_cover_skips_intermediate_body_and_caps_final(self):
+        Handler.routes["/rest/getCoverArt"] = (302, {"Location": "/rest/art_final"}, b"x" * (4 * 1024 * 1024))
+        Handler.routes["/rest/art_final"] = (200, {}, PNG + b"x" * subsonic.MAX_COVER_BYTES)
+        read_statuses = []
+        orig_read = http.client.HTTPResponse.read
+
+        def spy_read(resp, amt=None):
+            read_statuses.append((resp.status, amt))
+            return orig_read(resp, amt)
+
+        http.client.HTTPResponse.read = spy_read
+        try:
+            self.assertEqual(poll.cover_path(BASE, self.cfg, "big-redir", 5), "")
+            self.assertEqual(os.listdir(poll.COVER_DIR) if os.path.isdir(poll.COVER_DIR) else [], [])
+            self.assertEqual(read_statuses, [(200, subsonic.MAX_COVER_BYTES + 1)])
+        finally:
+            http.client.HTTPResponse.read = orig_read
 
     def test_non_image_is_not_written(self):
         Handler.routes["/rest/getCoverArt"] = (200, {}, b"<html>not art</html>")

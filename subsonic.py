@@ -225,40 +225,98 @@ class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
         super().__init__(proxies)
 
 
-class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect re-sends the credentials in the query string, so it may only
-    stay on the same scheme and host, or upgrade to HTTPS on the same host."""
+MAX_REDIRECTS = 5
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
-        same_origin = (new.scheme, new.netloc) == (old.scheme, old.netloc)
-        same_host_https = (
-            new.scheme == "https" and bool(new.hostname) and new.hostname == old.hostname
-        )
-        if same_origin or same_host_https:
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-        raise urllib.error.HTTPError(newurl, code, "refused unsafe redirect", headers, fp)
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Disable urllib's built-in redirect handler, which drains intermediate
+    3xx bodies with an unbounded fp.read() before raw() can cap reads."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _default_port(scheme):
+    return 443 if scheme == "https" else 80
+
+
+def _is_safe_redirect(old_url, new_url):
+    """A redirect re-sends the credentials in the query string, so it may only
+    stay on the same scheme and origin, or upgrade to HTTPS on the same host."""
+    old, new = urllib.parse.urlsplit(old_url), urllib.parse.urlsplit(new_url)
+    if new.scheme not in ("http", "https") or not new.hostname:
+        return False
+    if new.username is not None or new.password is not None:
+        return False
+    try:
+        old_port = old.port or _default_port(old.scheme)
+        new_port = new.port or _default_port(new.scheme)
+    except ValueError:
+        return False
+    same_origin = (new.scheme, new.hostname, new_port) == (old.scheme, old.hostname, old_port)
+    same_host_https = new.scheme == "https" and new.hostname == old.hostname
+    return same_origin or same_host_https
 
 
 _opener = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _SafeRedirect
+    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
 )
 
 
 def raw(url, timeout, limit=MAX_JSON_BYTES):
-    """GET url and return at most `limit` bytes; anything larger raises TooLarge."""
-    check_url(url, "url", lan_only=True)
-    with _opener.open(url, timeout=timeout) as r:
+    """GET url and return at most `limit` bytes; anything larger raises TooLarge.
+
+    Safe same-origin and same-host HTTPS-upgrade redirects are followed
+    explicitly (up to MAX_REDIRECTS hops) while closing each intermediate 3xx
+    response immediately without reading its body.
+    """
+    deadline = time.monotonic() + timeout
+    current = url
+    for hop in range(MAX_REDIRECTS + 1):
+        check_url(current, "url", lan_only=True)
+        remaining = timeout if hop == 0 else (deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("timed out")
         try:
-            declared = int(r.headers.get("Content-Length") or 0)
-        except ValueError:
-            declared = 0
-        if declared > limit:
-            raise TooLarge("response of %d bytes is over the %d byte cap" % (declared, limit))
-        data = r.read(limit + 1)
-    if len(data) > limit:
-        raise TooLarge("response is over the %d byte cap" % limit)
-    return data
+            with _opener.open(current, timeout=remaining) as r:
+                try:
+                    declared = int(r.headers.get("Content-Length") or 0)
+                except ValueError:
+                    declared = 0
+                if declared > limit:
+                    raise TooLarge(
+                        "response of %d bytes is over the %d byte cap" % (declared, limit)
+                    )
+                data = r.read(limit + 1)
+            if len(data) > limit:
+                raise TooLarge("response is over the %d byte cap" % limit)
+            return data
+        except urllib.error.HTTPError as e:
+            code, headers = e.code, e.headers
+            # Never drain an error or redirect body: close the socket at once.
+            e.close()
+            if code not in (301, 302, 303, 307, 308):
+                raise
+            location = (headers.get("Location") or "").strip()
+            if not location:
+                raise
+            if any(ord(c) < 0x20 or ord(c) == 0x7f for c in location):
+                raise urllib.error.HTTPError(
+                    current, code, "refused unsafe redirect", headers, None
+                )
+            next_url = urllib.parse.urljoin(current, location.replace(" ", "%20"))
+            next_url, _ = urllib.parse.urldefrag(next_url)
+            if not _is_safe_redirect(current, next_url):
+                raise urllib.error.HTTPError(
+                    next_url, code, "refused unsafe redirect", headers, None
+                )
+            if hop >= MAX_REDIRECTS:
+                raise urllib.error.HTTPError(
+                    next_url, code, "too many redirects", headers, None
+                )
+            current = next_url
 
 
 def call(base, cfg, endpoint, extra="", timeout=10):

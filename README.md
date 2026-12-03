@@ -119,10 +119,11 @@ one good poll clears it.
   is rejected and reported, e.g. `public_url must be https`. Redirects are
   followed only on the same origin or when upgrading to HTTPS on the same host.
 - **Bounded reads.** API answers are read up to 1 MiB and cover art up to 2 MiB;
-  a larger answer is dropped before it is parsed or written. Cached covers must
-  look like an image (JPEG, PNG, GIF, WebP), and the cache is capped at 100
-  files and 32 MiB, oldest evicted first. Replies from a controlled client are
-  capped at 1 MiB.
+  a larger answer is dropped before it is parsed or written, and intermediate
+  redirect responses are closed immediately without reading their bodies (capped
+  at 5 hops). Cached covers must look like an image (JPEG, PNG, GIF, WebP), and
+  the cache is capped at 100 files and 32 MiB, oldest evicted first. Replies
+  from a controlled client are capped at 1 MiB.
 - **Plain text only.** Titles, artists, albums, player names and error text come
   from a server or client, so every `Text` element sets
   `textFormat: Text.PlainText`; nothing is ever interpreted as markup.
