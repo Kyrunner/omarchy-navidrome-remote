@@ -2,11 +2,9 @@
 // Structure follows ky.seerr-requests / ky.jellyfin-nowplaying, the working
 // references for Omarchy's bar-widget contract on this machine.
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
-import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -15,26 +13,40 @@ Panel {
   ipcTarget: "ky.navidrome-remote"
   manageIpc: false
 
-  // ⛔ WITHOUT THESE THE WIDGET IS INVISIBLE. A Panel with no implicit size gets
-  // allocated zero width by the bar: it loads, runs, logs nothing fatal, and
-  // never appears. Nothing playing -> zero width; a FAULT keeps its width, so
-  // broken and silent never look the same. A failure that has NOT yet faulted is
-  // undecided, and stays zero-width ONLY while there is nothing to show -- which
-  // is the case at boot, before the first poll has ever landed. Once sessions are
-  // known the widget keeps showing them (marked stale) through a failing poll, so
-  // a mid-session blip cannot make it vanish under an open popout.
-  implicitWidth: (nd.ok && nd.count === 0 && root.hideWhenIdle)
-                 || (!nd.ok && !nd.faulted && nd.count === 0)
-                 ? 0 : button.implicitWidth
-  implicitHeight: button.implicitHeight
+  // Bar orientation and geometry from PluginBarApi (Panel does not inherit BarWidget).
+  property string fixedEdge: "center"
+  readonly property bool vertical: bar ? bar.vertical : false
+  readonly property int barSize: (bar && bar.barSize > 0)
+    ? bar.barSize
+    : (vertical ? Style.bar.sizeVertical : Style.bar.sizeHorizontal)
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
-  // The `bar` object carries foreground/urgent/fontFamily but NOT background or
-  // accent; reading those off it yields undefined, which QML paints black and
-  // only reports as a runtime warning.
-  readonly property color background: Color.bar.background
-  readonly property color accent: Color.accent
+  // ⛔ WITHOUT THESE THE WIDGET IS INVISIBLE. A Panel with no implicit size gets
+  // allocated zero extent by the bar: it loads, runs, logs nothing fatal, and
+  // never appears. Nothing playing -> zero extent along the bar; a FAULT keeps
+  // its slot, so broken and silent never look the same. A failure that has NOT
+  // yet faulted is undecided, and stays hidden ONLY while there is nothing to
+  // show -- which is the case at boot, before the first poll has ever landed.
+  // Once sessions are known the widget keeps showing them (marked stale) through
+  // a failing poll, so a mid-session blip cannot make it vanish under an open popout.
+  readonly property bool barButtonShown: !((nd.ok && nd.count === 0 && root.hideWhenIdle)
+                                           || (!nd.ok && !nd.faulted && nd.count === 0))
+
+  // Collapse along the bar's main axis (width on horizontal bars, height on
+  // vertical bars) while keeping the cross-axis matched to root.barSize.
+  implicitWidth: root.vertical
+                 ? root.barSize
+                 : (root.barButtonShown ? button.implicitWidth : 0)
+  implicitHeight: root.vertical
+                  ? (root.barButtonShown ? button.implicitHeight : 0)
+                  : root.barSize
+
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
+  // The `bar` object carries foreground/urgent/fontFamily but NOT accent;
+  // reading that off it yields undefined, which QML paints black and only
+  // reports as a runtime warning.
+  readonly property color background: Commons.Color.bar.background
+  readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -64,8 +76,8 @@ Panel {
   BarIconButton {
     id: button
     anchors.fill: parent
-    // A zero-width slot still paints its icon over the neighbours in 4.5.
-    visible: root.implicitWidth > 0
+    // A zero-extent slot still paints its icon over the neighbours in 4.5+.
+    visible: root.barButtonShown
     bar: root.bar
     // iconComponent hides the glyph Text (BarIconButton.qml:32), so `text` stays
     // empty or both would count as content.
@@ -301,7 +313,7 @@ Panel {
               // progress
               Rectangle {
                 Layout.fillWidth: true
-                height: Style.space(4)
+                Layout.preferredHeight: Style.space(4)
                 radius: height / 2
                 color: Qt.darker(root.foreground, 3.0)
                 Rectangle {
@@ -316,7 +328,7 @@ Panel {
                          ? parent.width * Math.min(1, root.livePos(modelData) / modelData.duration_sec)
                          : 0
                   // Match the 1 Hz tick so the bar creeps instead of stepping.
-                  Behavior on width { NumberAnimation { duration: 900; easing.type: Easing.Linear } }
+                  Behavior on width { NumberAnimation { duration: Style.duration(900); easing.type: Easing.Linear } }
                 }
               }
 

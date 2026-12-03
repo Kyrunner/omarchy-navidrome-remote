@@ -1,7 +1,6 @@
 // Owns the poll, the parsed state, and the transport commands.
 // Knows nothing about how any of it is drawn.
 import QtQuick
-import Quickshell
 import Quickshell.Io
 
 Item {
@@ -36,7 +35,7 @@ Item {
 
   readonly property int count: sessions ? sessions.length : 0
   readonly property bool anyPlaying: {
-    for (var i = 0; i < count; i++) if (!sessions[i].paused) return true
+    for (let i = 0; i < count; i++) if (!sessions[i].paused) return true
     return false
   }
   readonly property string barSummary: {
@@ -56,7 +55,7 @@ Item {
         var raw = this.text ? this.text.trim() : ""
         if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
         try {
-          var d = JSON.parse(raw)
+          let d = JSON.parse(raw)
           svc.ok = !!d.ok
           svc.error = d.error ? String(d.error) : ""
           if (d.ok) {
@@ -84,7 +83,7 @@ Item {
       onStreamFinished: {
         var raw = this.text ? this.text.trim() : ""
         var good = false, msg = "failed"
-        try { var d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
+        try { let d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
         svc.actionError = good ? "" : String(msg)
         svc.busyKey = ""
         // The client is the authority on what happened; re-poll rather than
