@@ -43,7 +43,7 @@ Create `~/.config/omarchy-navidrome/config.json`:
 | `url` | Primary/LAN address, polled all day. Must be `https://` for any non-loopback destination; plain `http://` is accepted here **only** for loopback (`127.0.0.0/8`, `::1`, enforced on the socket before credentials are sent). |
 | `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. **Must be `https://`** — plain HTTP is always refused. |
 | `user` / `password` | Navidrome login. Sent as Subsonic token auth (`md5(password + salt)`, fresh CSPRNG salt per request via `secrets`), never as the password itself. |
-| `controllers` | Optional. One entry per client you want to control. Plain `http://` is restricted to loopback or RFC 1918 / IPv6 ULA addresses (never link-local or CGNAT), and plain-HTTP controllers are never probed while on the `public` endpoint. |
+| `controllers` | Optional. One entry per client you want to control. Plain `http://` is restricted to loopback or RFC 1918 / IPv6 ULA addresses (never link-local or CGNAT). Plain-HTTP and private-IP controllers are never probed or commanded while on the `public` endpoint, and `control.py` verifies live LAN reachability before sending credentials. |
 
 ### Controllers
 
@@ -115,9 +115,13 @@ one good poll clears it.
   offline, so `public_url` and every non-loopback `url` must use verified
   `https://`. Plain `http://` for Subsonic `url` is restricted strictly to
   loopback (`127.0.0.0/8`, `::1`); plain `http://` for a Kodi LAN controller is
-  restricted to loopback, RFC 1918, or IPv6 ULA (never link-local or CGNAT),
-  and plain-HTTP Kodi controllers are never probed while on the `public`
-  endpoint. DNS is resolved once under a wall-clock deadline, every resolved
+  restricted to loopback, RFC 1918, or IPv6 ULA (never link-local or CGNAT).
+  Plain-HTTP and private-IP Kodi controllers are neither probed (`poll.py`) nor
+  commanded (`control.py`) while on the `public` endpoint, and `control.py`
+  verifies the active LAN Subsonic endpoint before sending Kodi Basic
+  credentials (so a stale UI row after a network change cannot leak credentials
+  to a reused private address). DNS is resolved once under a wall-clock deadline,
+  every resolved
   address and the connected peer must satisfy the boundary before any data is
   sent, ambient HTTP/HTTPS proxies are disabled and refused, and redirects are
   followed only on the exact same origin (scheme, host, and port).

@@ -30,6 +30,7 @@ sys.path.insert(0, HERE)
 TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_STATE_HOME"] = TMP.name
 os.environ["OMARCHY_NAVIDROME_CONFIG"] = os.path.join(TMP.name, "config.json")
+import control   # noqa: E402
 import cover     # noqa: E402
 import kodi      # noqa: E402
 import poll      # noqa: E402
@@ -1261,6 +1262,222 @@ class FailoverStateAndDataCaps(unittest.TestCase):
             tls_srv.shutdown()
             tls_srv.server_close()
             t.join(timeout=2)
+
+    def test_control_refuses_lan_only_kodi_when_public_sticky_or_public_only(self):
+        Handler.hits.clear()
+        Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+        Handler.routes["/jsonrpc"] = (200, {}, b'{"jsonrpc":"2.0","id":1,"result":"OK"}')
+
+        # 1. Sticky public endpoint in endpoint.json refuses immediately with zero Kodi or Subsonic I/O.
+        write_config(
+            url=BASE,
+            public_url="https://music.example.com",
+            controllers=[{
+                "player": "KodiBox",
+                "type": "kodi",
+                "url": BASE,
+                "user": "k",
+                "password": "secret",
+            }],
+        )
+        subsonic.save_json(subsonic.ENDPOINT_FILE, {"which": "public", "since": time.time()})
+        p = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiBox", "playpause"],
+            env=os.environ.copy(), capture_output=True, text=True,
+        )
+        self.assertNotEqual(p.returncode, 0)
+        d = json.loads(p.stdout)
+        self.assertFalse(d["ok"])
+        self.assertIn("LAN-only", d["error"])
+        self.assertEqual(Handler.hits.get("/jsonrpc", 0), 0)
+        self.assertEqual(Handler.hits.get("/rest/ping", 0), 0)
+
+        # 2. public_url-only config refuses plain-HTTP IP, plain-HTTP hostname, and private-IP HTTPS controllers.
+        if os.path.exists(subsonic.ENDPOINT_FILE):
+            os.unlink(subsonic.ENDPOINT_FILE)
+        for ctl_url in (BASE, "http://kodi-hostname.local:8080", "https://192.168.50.20:8443"):
+            write_config(
+                public_url="https://music.example.com",
+                controllers=[{
+                    "player": "KodiBox",
+                    "type": "kodi",
+                    "url": ctl_url,
+                    "user": "k",
+                    "password": "secret",
+                }],
+            )
+            p2 = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiBox", "playpause"],
+                env=os.environ.copy(), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p2.returncode, 0, msg=ctl_url)
+            d2 = json.loads(p2.stdout)
+            self.assertFalse(d2["ok"], msg=ctl_url)
+            self.assertIn("LAN-only", d2["error"], msg=ctl_url)
+        self.assertEqual(Handler.hits.get("/jsonrpc", 0), 0)
+
+    def test_control_blocks_stale_lan_row_after_network_change(self):
+        cert, key = _make_test_cert(self)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(cert, key)
+        cli_ctx = ssl.create_default_context(cafile=cert)
+
+        tls_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls_srv.socket = srv_ctx.wrap_socket(tls_srv.socket, server_side=True)
+        tls_port = tls_srv.server_address[1]
+        t = threading.Thread(target=tls_srv.serve_forever, daemon=True)
+        t.start()
+
+        # Reserve and immediately close a local port to simulate an unreachable LAN server.
+        dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dead.bind(("127.0.0.1", 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()
+
+        Handler.hits.clear()
+        Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+        Handler.routes["/jsonrpc"] = (200, {}, b'{"jsonrpc":"2.0","id":1,"result":"OK"}')
+
+        orig_opener = subsonic._opener
+        subsonic._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            subsonic._LoopbackHTTPHandler,
+            subsonic._DeadlineHTTPSHandler(context=cli_ctx),
+            subsonic._NoRedirects,
+        )
+        try:
+            # Stale "lan" state right after a network change; Kodi URL points to a live
+            # plain-HTTP listener (simulating a reused private address on the new network).
+            write_config(
+                url="https://127.0.0.1:%d" % dead_port,
+                public_url="https://127.0.0.1:%d" % tls_port,
+                controllers=[{
+                    "player": "KodiBox",
+                    "type": "kodi",
+                    "url": BASE,
+                    "user": "k",
+                    "password": "secret",
+                }],
+            )
+            subsonic.save_json(subsonic.ENDPOINT_FILE, {"which": "lan", "since": time.time()})
+
+            import io
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            old_argv = sys.argv
+            sys.stdout = buf
+            sys.argv = ["control.py", "KodiBox", "playpause"]
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    control.main()
+            finally:
+                sys.stdout = old_stdout
+                sys.argv = old_argv
+
+            self.assertEqual(cm.exception.code, 1)
+            data = json.loads(buf.getvalue())
+            self.assertFalse(data["ok"])
+            self.assertIn("LAN-only", data["error"])
+            self.assertEqual(
+                Handler.hits.get("/jsonrpc", 0), 0,
+                "Kodi Basic credentials were sent over plain HTTP after network change!",
+            )
+            self.assertEqual(subsonic.load_json(subsonic.ENDPOINT_FILE, {}).get("which"), "public")
+
+            # Also verify LAN-only config (no public_url) refuses when LAN is unreachable.
+            write_config(
+                url="https://127.0.0.1:%d" % dead_port,
+                controllers=[{
+                    "player": "KodiBox",
+                    "type": "kodi",
+                    "url": BASE,
+                    "user": "k",
+                    "password": "secret",
+                }],
+            )
+            subsonic.save_json(subsonic.ENDPOINT_FILE, {"which": "lan", "since": time.time()})
+            p = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiBox", "playpause"],
+                env=os.environ.copy(), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            self.assertFalse(json.loads(p.stdout)["ok"])
+            self.assertEqual(Handler.hits.get("/jsonrpc", 0), 0)
+        finally:
+            subsonic._opener = orig_opener
+            tls_srv.shutdown()
+            tls_srv.server_close()
+            t.join(timeout=2)
+
+    def test_control_succeeds_on_active_lan_and_allows_non_private_https_on_public(self):
+        Handler.hits.clear()
+        calls = [0]
+
+        def kodi_ok(_req):
+            calls[0] += 1
+            if calls[0] == 1:
+                return (200, {}, b'{"jsonrpc":"2.0","id":1,"result":[{"playerid":0,"type":"audio"}]}')
+            return (200, {}, b'{"jsonrpc":"2.0","id":1,"result":"OK"}')
+
+        Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+        Handler.routes["/jsonrpc"] = kodi_ok
+
+        # Active LAN endpoint passes live ping check and dispatches Kodi command.
+        write_config(
+            url=BASE,
+            public_url="https://music.example.com",
+            controllers=[{
+                "player": "KodiBox",
+                "type": "kodi",
+                "url": BASE,
+                "user": "k",
+                "password": "secret",
+            }],
+        )
+        subsonic.save_json(subsonic.ENDPOINT_FILE, {"which": "lan", "since": time.time()})
+        p = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiBox", "playpause"],
+            env=os.environ.copy(), capture_output=True, text=True, check=True,
+        )
+        d = json.loads(p.stdout)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["player"], "KodiBox")
+        self.assertEqual(d["action"], "playpause")
+        self.assertEqual(Handler.hits.get("/rest/ping", 0), 1)
+        self.assertEqual(Handler.hits.get("/jsonrpc", 0), 2)
+
+        # Non-private HTTPS controller is allowed even on public-only config.
+        https_ctl = {
+            "player": "RemoteKodi",
+            "type": "kodi",
+            "url": "https://kodi.example.com:8443",
+            "user": "k",
+            "password": "secret",
+        }
+        self.assertFalse(subsonic.is_lan_only_controller(https_ctl))
+        write_config(public_url="https://music.example.com", controllers=[https_ctl])
+        subsonic.save_json(subsonic.ENDPOINT_FILE, {"which": "public", "since": time.time()})
+
+        called = []
+        orig_kodi_control = kodi.control
+        kodi.control = lambda ctl, act, **kw: called.append((ctl["url"], act))
+        import io
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_argv = sys.argv
+        sys.stdout = buf
+        sys.argv = ["control.py", "RemoteKodi", "stop"]
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                control.main()
+        finally:
+            kodi.control = orig_kodi_control
+            sys.stdout = old_stdout
+            sys.argv = old_argv
+
+        self.assertEqual(cm.exception.code, 0)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+        self.assertEqual(called, [("https://kodi.example.com:8443", "stop")])
 
     def test_poll_caps_sessions_strings_reports_subsonic_rejection_and_cools_down_getsong(self):
         write_config(url=BASE)

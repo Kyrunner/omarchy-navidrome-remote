@@ -159,10 +159,7 @@ def main():
                 "No remote control for %s — its state comes from the "
                 "client's last report, so a pause may still show as playing" % player
             )
-        elif which == "public" and (
-            subsonic.is_http_url(ctl.get("url", ""))
-            or subsonic.is_private_host(ctl.get("url", ""))
-        ):
+        elif which == "public" and subsonic.is_lan_only_controller(ctl):
             # Never probe ANY plain-HTTP Kodi controller (IP or hostname) or
             # private-IP controller while on the public endpoint.
             control_error = "%s is LAN-only — not reachable from here" % player

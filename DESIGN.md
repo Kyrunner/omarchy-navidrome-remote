@@ -64,8 +64,11 @@ HTTP for `url` is limited strictly to loopback (`127.0.0.0/8`, `::1`): every
 request carries the user name, salt and token in its query string, so an
 unattended LAN re-probe on an overlapping RFC 1918 network can never leak
 Subsonic credentials. Plain HTTP for Kodi controllers is limited to loopback,
-RFC 1918, and IPv6 ULA, and plain-HTTP controllers are never probed while on
-the `public` endpoint.
+RFC 1918, and IPv6 ULA. Plain-HTTP and private-IP controllers are neither
+probed (`poll.py`) nor commanded (`control.py`) while on the `public` endpoint,
+and `control.py` verifies live LAN endpoint reachability before sending Kodi
+Basic credentials so a stale row after a network change cannot reach a reused
+private address.
 
 `public_url` exists so the widget keeps working away from home, where it backs
 off to a 20s poll — still responsive enough to track song changes, far below any
@@ -306,8 +309,11 @@ than one that briefly reads stale.
 ## Control actions
 
 `backend.sh control <player> <action>` with `playpause`, `next`, `previous`, or
-`stop`. For a Kodi controller that resolves to `Player.GetActivePlayers` for the
-player id, then the matching JSON-RPC call.
+`stop`. Before touching a plain-HTTP or private-IP controller, `control.py`
+enforces the same public-endpoint guard as `poll.py` and confirms live LAN
+endpoint reachability via `ping` (while `Panel.qml` also disables transport
+controls when the last poll is stale). For a Kodi controller that resolves to
+`Player.GetActivePlayers` for the player id, then the matching JSON-RPC call.
 
 The row shows the action in flight and surfaces failures inline rather than
 optimistically redrawing — the poll is what confirms the new state.

@@ -169,7 +169,7 @@ Panel {
         // Space toggles the first controllable session — the common case is one
         // device, and reaching for the mouse to pause is the thing this widget
         // exists to avoid.
-        if (t === " " && nd.count > 0 && nd.sessions[0].controllable)
+        if (t === " " && nd.count > 0 && !nd.stale && nd.sessions[0].controllable)
           nd.control(nd.sessions[0].player, "playpause")
       }
 
@@ -257,6 +257,10 @@ Panel {
               spacing: Style.space(6)
 
               readonly property bool busy: nd.busyKey.indexOf(modelData.player + "/") === 0
+              readonly property bool canControl: !!modelData.controllable && !nd.stale
+              readonly property string disabledReason: modelData.controllable
+                ? "Unavailable while connection is stale"
+                : (modelData.control_error || "")
               readonly property string coverUri: root.safeCoverUri(modelData.cover)
               readonly property string safeUrl: root.safeWebUrl(modelData.web_url)
 
@@ -380,34 +384,34 @@ Panel {
 
                 PanelActionButton {
                   iconText: "󰒮"
-                  tooltipText: modelData.controllable ? "Previous" : modelData.control_error
-                  foreground: modelData.controllable ? root.dim : Qt.darker(root.dim, 1.6)
+                  tooltipText: canControl ? "Previous" : disabledReason
+                  foreground: canControl ? root.dim : Qt.darker(root.dim, 1.6)
                   hoverColor: root.accent
-                  enabled: modelData.controllable && nd.busyKey === ""
+                  enabled: canControl && nd.busyKey === ""
                   onClicked: nd.control(modelData.player, "previous")
                 }
                 PanelActionButton {
                   iconText: modelData.paused ? "󰐊" : "󰏤"
-                  tooltipText: modelData.controllable ? (modelData.paused ? "Play" : "Pause") : modelData.control_error
-                  foreground: modelData.controllable ? root.foreground : Qt.darker(root.dim, 1.6)
+                  tooltipText: canControl ? (modelData.paused ? "Play" : "Pause") : disabledReason
+                  foreground: canControl ? root.foreground : Qt.darker(root.dim, 1.6)
                   hoverColor: root.accent
-                  enabled: modelData.controllable && nd.busyKey === ""
+                  enabled: canControl && nd.busyKey === ""
                   onClicked: nd.control(modelData.player, "playpause")
                 }
                 PanelActionButton {
                   iconText: "󰒭"
-                  tooltipText: modelData.controllable ? "Next" : modelData.control_error
-                  foreground: modelData.controllable ? root.dim : Qt.darker(root.dim, 1.6)
+                  tooltipText: canControl ? "Next" : disabledReason
+                  foreground: canControl ? root.dim : Qt.darker(root.dim, 1.6)
                   hoverColor: root.accent
-                  enabled: modelData.controllable && nd.busyKey === ""
+                  enabled: canControl && nd.busyKey === ""
                   onClicked: nd.control(modelData.player, "next")
                 }
                 PanelActionButton {
                   iconText: "󰓛"
-                  tooltipText: modelData.controllable ? "Stop" : modelData.control_error
-                  foreground: modelData.controllable ? root.dim : Qt.darker(root.dim, 1.6)
+                  tooltipText: canControl ? "Stop" : disabledReason
+                  foreground: canControl ? root.dim : Qt.darker(root.dim, 1.6)
                   hoverColor: root.urgent
-                  enabled: modelData.controllable && nd.busyKey === ""
+                  enabled: canControl && nd.busyKey === ""
                   onClicked: nd.control(modelData.player, "stop")
                 }
               }

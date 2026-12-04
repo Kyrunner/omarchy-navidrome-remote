@@ -9,7 +9,6 @@ needs its own adapter.
 """
 
 import json
-import os
 import sys
 import time
 import urllib.error
@@ -17,9 +16,6 @@ import urllib.error
 import kodi
 import subsonic
 
-CONFIG = os.environ.get("OMARCHY_NAVIDROME_CONFIG") or os.path.expanduser(
-    "~/.config/omarchy-navidrome/config.json"
-)
 ACTIONS = ("playpause", "next", "previous", "stop")
 CONTROL_DEADLINE_SEC = 10.0
 
@@ -44,22 +40,11 @@ def main():
     deadline = time.monotonic() + CONTROL_DEADLINE_SEC
 
     try:
-        raw_bytes = subsonic.read_safe_file(
-            CONFIG, max_bytes=subsonic.MAX_CONFIG_BYTES, follow_symlinks=True
-        )
+        cfg = subsonic.load_config()
     except FileNotFoundError:
         out(False, error="not configured")
-    except OSError:
-        out(False, error="not configured")
-
-    if raw_bytes is None:
-        out(False, error="bad config")
-    try:
-        cfg = json.loads(raw_bytes.decode("utf-8"))
-    except Exception:
-        out(False, error="bad config")
-    if not isinstance(cfg, dict):
-        out(False, error="bad config")
+    except ValueError as e:
+        out(False, error=str(e) or "bad config")
 
     controllers = cfg.get("controllers")
     if not isinstance(controllers, list):
@@ -77,6 +62,41 @@ def main():
         out(False, error="no controller configured for %s" % player)
     if ctl.get("type") != "kodi":
         out(False, error="unsupported controller type %r" % ctl.get("type"))
+
+    try:
+        subsonic.check_url(ctl.get("url"), "controller url", allow_http="private")
+    except subsonic.EndpointRefused as e:
+        out(False, error=str(e))
+
+    # Apply the same public-endpoint guard as poll.py before sending any
+    # controller request or Basic credentials. For plain-HTTP or private-IP
+    # controllers, refuse immediately if no LAN endpoint is configured or the
+    # public endpoint is sticky, and otherwise verify live LAN reachability
+    # right now so a stale row after a network change cannot leak credentials
+    # to a reused private address.
+    if subsonic.is_lan_only_controller(ctl):
+        lan = cfg.get("url") if isinstance(cfg.get("url"), str) else ""
+        on_public, _state, _order = subsonic.endpoint_order(cfg)
+        if not lan or on_public:
+            out(False, error="%s is LAN-only — not reachable from here" % player)
+        try:
+            which, _base, _timeout, _body = subsonic.pick_endpoint(
+                cfg, probe="ping", deadline=deadline
+            )
+        except subsonic.AuthError:
+            out(False, error="auth failed")
+        except subsonic.EndpointRefused as e:
+            out(False, error=str(e))
+        except subsonic.TooLarge:
+            out(False, error="response too large")
+        except TimeoutError:
+            out(False, error="timed out")
+        except RuntimeError as e:
+            out(False, error=str(e) or "rejected")
+        except Exception:
+            out(False, error="unreachable")
+        if which != "lan":
+            out(False, error="%s is LAN-only — not reachable from here" % player)
 
     try:
         kodi.control(ctl, action, deadline=deadline)

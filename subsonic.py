@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Shared Subsonic plumbing: config, endpoint selection, authenticated calls.
 
-Imported by poll.py, star.py, and cover.py. control.py talks to a media client
-over that client's own protocol, reusing only the shared config/URL/socket
-hardening primitives from here.
+Imported by poll.py, star.py, cover.py, and control.py. control.py talks to a
+media client over that client's own protocol, reusing the shared config,
+endpoint-selection, URL, and socket hardening primitives from here.
 """
 
 import hashlib
@@ -434,6 +434,18 @@ def is_http_url(url):
     if not isinstance(url, str):
         return False
     return urllib.parse.urlsplit(url).scheme == "http"
+
+
+def is_lan_only_controller(ctl):
+    """True when a controller uses plain HTTP or a literal private/loopback IP.
+
+    Such controllers must never receive probes or commands while on the public
+    endpoint or without confirming that the LAN endpoint is currently active.
+    """
+    if not isinstance(ctl, dict):
+        return True
+    url = ctl.get("url", "")
+    return is_http_url(url) or is_private_host(url)
 
 
 def _default_port(scheme):
