@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
-"""Network safety rules for the Navidrome backend.
+"""Network safety, image sanitization, deadline, and state-storage tests.
 
     python3 network-safety.test.py
 
-1. Credentials never travel over plain HTTP outside a private network:
-   `public_url` must be HTTPS; `url` may be HTTP only for a private/loopback host;
-   a redirect may not move a request from HTTPS to HTTP or to another HTTP host.
-2. Every network read is capped: an oversized API or cover-art answer is dropped
-   before it is parsed or written, and the cover cache is capped per file, by
-   file count and by total size.
-
-Uses only a throwaway server on 127.0.0.1 and a temp directory.
+Uses only throwaway servers on 127.0.0.1 and a temporary directory.
 """
+import hashlib
 import http.client
 import http.server
 import json
@@ -19,6 +13,8 @@ import os
 import shutil
 import socket
 import ssl
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,24 +23,164 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 TMP = tempfile.TemporaryDirectory()
 os.environ["XDG_STATE_HOME"] = TMP.name
 os.environ["OMARCHY_NAVIDROME_CONFIG"] = os.path.join(TMP.name, "config.json")
+import cover     # noqa: E402
 import kodi      # noqa: E402
 import poll      # noqa: E402
 import subsonic  # noqa: E402
 
-PNG = b"\x89PNG\r\n\x1a\n"
+
+# ---- minimal real image fixture builders (stdlib only) --------------------
+
+def _png_chunk(ctype, payload, bad_crc=False):
+    crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+    if bad_crc:
+        crc ^= 0x12345678
+    return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+
+def make_png(w=2, h=2, color_type=2, bit_depth=8, interlace=0,
+             extra_before=(), extra_after=(), plte=None, trns=None,
+             idat_override=None, split_idat=False, non_contig_idat=False,
+             trailing=b"", bad_crc_chunk=False):
+    ihdr = struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, interlace)
+    parts = [b"\x89PNG\r\n\x1a\n", _png_chunk(b"IHDR", ihdr, bad_crc=bad_crc_chunk)]
+    for ctype, payload in extra_before:
+        parts.append(_png_chunk(ctype, payload))
+    if plte is not None:
+        parts.append(_png_chunk(b"PLTE", plte))
+    if trns is not None:
+        parts.append(_png_chunk(b"tRNS", trns))
+
+    if idat_override is not None:
+        zdata = idat_override
+    else:
+        exp = cover._png_expected_scanline_bytes(w, h, color_type, bit_depth, interlace)
+        zdata = zlib.compress(b"\x00" * exp)
+
+    if split_idat and len(zdata) > 2:
+        parts.append(_png_chunk(b"IDAT", zdata[:2]))
+        if non_contig_idat:
+            parts.append(_png_chunk(b"tEXt", b"k\x00v"))
+        parts.append(_png_chunk(b"IDAT", zdata[2:]))
+    else:
+        parts.append(_png_chunk(b"IDAT", zdata))
+
+    for ctype, payload in extra_after:
+        parts.append(_png_chunk(ctype, payload))
+    parts.append(_png_chunk(b"IEND", b""))
+    parts.append(trailing)
+    return b"".join(parts)
+
+
+def _jpeg_seg(marker, body):
+    return bytes((0xFF, marker)) + struct.pack(">H", len(body) + 2) + body
+
+
+def make_jpeg(w=4, h=4, sof=0xC0, precision=8, comps=3,
+              extra_segments=(), ecs=b"\x12\xff\x00\x34\xff\xd0\x56",
+              sos_count=1, duplicate_sof=False, add_dnl=False, trailing=b""):
+    out = [b"\xff\xd8"]
+    for m, body in extra_segments:
+        out.append(_jpeg_seg(m, body))
+    sof_body = struct.pack(">BHHB", precision, h, w, comps)
+    for i in range(comps):
+        sof_body += bytes((i + 1, 0x11, 0))
+    out.append(_jpeg_seg(sof, sof_body))
+    if duplicate_sof:
+        out.append(_jpeg_seg(sof, sof_body))
+    # Minimal DQT & DHT markers
+    out.append(_jpeg_seg(0xDB, b"\x00" + b"\x10" * 64))
+    out.append(_jpeg_seg(0xC4, b"\x00" + b"\x00" * 16))
+    sos_body = bytes((comps,)) + b"".join(bytes((i + 1, 0x00)) for i in range(comps)) + b"\x00\x3f\x00"
+    for _ in range(sos_count):
+        out.append(_jpeg_seg(0xDA, sos_body))
+        out.append(ecs)
+    if add_dnl:
+        out.append(_jpeg_seg(0xDC, struct.pack(">H", h)))
+    out.append(b"\xff\xd9")
+    out.append(trailing)
+    return b"".join(out)
+
+
+def _riff_chunk(fcc, payload):
+    pad = b"\x00" if (len(payload) & 1) else b""
+    return fcc + struct.pack("<I", len(payload)) + payload + pad
+
+
+def make_webp_vp8(w=4, h=4, extra_chunks=(), vp8x_flags=None, alph=None, trailing=b""):
+    vp8_payload = b"\x10\x00\x00" + b"\x9d\x01\x2a" + struct.pack("<HH", w, h) + b"\x00\x00"
+    body = bytearray(b"WEBP")
+    if vp8x_flags is not None:
+        vp8x = (
+            bytes((vp8x_flags, 0, 0, 0))
+            + (w - 1).to_bytes(3, "little")
+            + (h - 1).to_bytes(3, "little")
+        )
+        body += _riff_chunk(b"VP8X", vp8x)
+    if alph is not None:
+        body += _riff_chunk(b"ALPH", alph)
+    body += _riff_chunk(b"VP8 ", vp8_payload)
+    for fcc, payload in extra_chunks:
+        body += _riff_chunk(fcc, payload)
+    return b"RIFF" + struct.pack("<I", len(body)) + bytes(body) + trailing
+
+
+def make_webp_vp8l(w=4, h=4, extra_chunks=(), vp8x_flags=None, trailing=b""):
+    bits = ((w - 1) & 0x3FFF) | (((h - 1) & 0x3FFF) << 14)
+    vp8l_payload = b"\x2f" + struct.pack("<I", bits) + b"\x00\x00"
+    body = bytearray(b"WEBP")
+    if vp8x_flags is not None:
+        vp8x = (
+            bytes((vp8x_flags, 0, 0, 0))
+            + (w - 1).to_bytes(3, "little")
+            + (h - 1).to_bytes(3, "little")
+        )
+        body += _riff_chunk(b"VP8X", vp8x)
+    body += _riff_chunk(b"VP8L", vp8l_payload)
+    for fcc, payload in extra_chunks:
+        body += _riff_chunk(fcc, payload)
+    return b"RIFF" + struct.pack("<I", len(body)) + bytes(body) + trailing
+
+
+def make_gif(w=2, h=2, frames=1, gce=None, extra_ext=(), lzw_min=2, trailing=b""):
+    out = [b"GIF89a"]
+    # LSD with 2-color GCT (packed=0x80)
+    out.append(struct.pack("<HHBBB", w, h, 0x80, 0, 0))
+    out.append(b"\x00\x00\x00\xff\xff\xff")
+    for label, subblocks in extra_ext:
+        out.append(bytes((0x21, label)) + subblocks + b"\x00")
+    if gce is not None:
+        out.append(b"\x21\xf9\x04" + gce + b"\x00")
+    for _ in range(frames):
+        out.append(b"\x2c" + struct.pack("<HHHHB", 0, 0, w, h, 0))
+        out.append(bytes((lzw_min, 2, 0x4C, 0x01, 0x00)))
+    out.append(b"\x3b")
+    out.append(trailing)
+    return b"".join(out)
+
+
+VALID_PNG = make_png(4, 4)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     routes = {}
+    hits = {}
 
-    def do_GET(self):
-        status, headers, body = self.routes[self.path.split("?")[0]]
+    def _serve(self):
+        path = self.path.split("?")[0]
+        Handler.hits[path] = Handler.hits.get(path, 0) + 1
+        entry = self.routes[path]
+        if callable(entry):
+            status, headers, body = entry(self)
+        else:
+            status, headers, body = entry
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -52,7 +188,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
-            pass  # the client hung up at its cap, which is the point
+            pass
+
+    def do_GET(self):
+        self._serve()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 0:
+            self.rfile.read(length)
+        self._serve()
 
     def log_message(self, *a):
         pass
@@ -67,6 +212,7 @@ def setUpModule():
 
 def tearDownModule():
     SERVER.shutdown()
+    SERVER.server_close()
     TMP.cleanup()
 
 
@@ -90,92 +236,109 @@ class HttpsRule(unittest.TestCase):
         write_config(public_url="https://music.example.com")
         self.assertEqual(subsonic.load_config()["public_url"], "https://music.example.com")
 
-    def test_lan_url_literal_ips_and_schemes(self):
-        for ok in ("http://127.0.0.1:4533", "http://localhost:4533", "http://10.0.0.5:4533",
-                   "http://172.16.4.4", "http://192.168.50.2:4533", "http://musicbox:4533",
-                   "http://musicbox.local:4533", "http://[::1]:4533", "https://music.example.com"):
+    def test_subsonic_url_is_loopback_only_for_plain_http(self):
+        for ok in ("http://127.0.0.1:4533", "http://127.0.1.1:4533", "http://localhost:4533",
+                   "http://[::1]:4533", "http://[::ffff:127.0.0.1]:4533",
+                   "https://music.example.com", "https://192.168.50.2:4533"):
             write_config(url=ok)
             self.assertEqual(subsonic.load_config()["url"], ok)
-        for bad in ("http://203.0.113.9:4533", "http://8.8.8.8", "http://172.32.0.1",
+
+        # RFC 1918, link-local, CGNAT, and public IPs MUST be rejected for plain-HTTP Subsonic.
+        for bad in ("http://10.0.0.5:4533", "http://172.16.4.4", "http://192.168.50.2:4533",
+                    "http://169.254.1.10:4533", "http://100.64.0.5:4533",
+                    "http://203.0.113.9:4533", "http://8.8.8.8", "http://172.32.0.1",
                     "http://0.0.0.0:4533", "http://[::ffff:8.8.8.8]:4533",
                     "file:///etc/passwd", "musicbox:4533"):
             write_config(url=bad)
             with self.assertRaises(subsonic.EndpointRefused, msg=bad) as cm:
                 subsonic.load_config()
-            self.assertIn("url must be https unless it is a private or loopback address", str(cm.exception))
+            self.assertIn("url must be https unless it is a loopback address", str(cm.exception))
 
-    def test_connection_enforces_private_boundary_regardless_of_hostname_spelling(self):
+    def test_url_syntax_rejects_userinfo_query_fragment_ports_and_control_chars(self):
+        for bad in (
+            "https://user:pass@music.example.com",
+            "https://music.example.com?a=1",
+            "https://music.example.com#frag",
+            "https://music.example.com:0",
+            "https://music.example.com:99999",
+            "https://music.example.com/a\nb",
+            "http://127.0.0.1:4533\r\n",
+            "http://127.0.0.1:4533/path?x=1",
+        ):
+            write_config(url=bad)
+            with self.assertRaises(subsonic.EndpointRefused, msg=bad):
+                subsonic.load_config()
+
+    def test_connection_enforces_loopback_boundary_for_subsonic_hostnames(self):
         port = SERVER.server_address[1]
         orig = socket.getaddrinfo
         Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
         try:
-            # LAN-looking hostnames resolving to a public IP must be refused BEFORE connecting.
-            for name in ("musicbox", "musicbox.local", "localhost", "music.example.com"):
-                socket.getaddrinfo = lambda h, p, *a, **kw: [
-                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))
+            # LAN RFC 1918 and public resolutions MUST be refused BEFORE connecting.
+            for ip in ("192.168.50.2", "10.0.0.5", "203.0.113.5", "::ffff:192.168.50.2"):
+                socket.getaddrinfo = lambda h, p, *a, _ip=ip, **kw: [
+                    (socket.AF_INET6 if ":" in _ip else socket.AF_INET,
+                     socket.SOCK_STREAM, 6, "", (_ip, port, 0, 0) if ":" in _ip else (_ip, port))
                 ]
-                with self.assertRaises(subsonic.EndpointRefused, msg=name):
-                    subsonic.call("http://%s:%d" % (name, port), {"user": "u", "password": "p"}, "ping", timeout=2)
+                with self.assertRaises(subsonic.EndpointRefused, msg=ip):
+                    subsonic.call("http://musicbox.local:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
 
-            # Mixed private + public DNS answers must be refused.
+            # Mixed loopback + LAN DNS answers must be refused.
             socket.getaddrinfo = lambda h, p, *a, **kw: [
                 (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.2", port)),
             ]
             with self.assertRaises(subsonic.EndpointRefused):
                 subsonic.call("http://musicbox.local:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
 
-            # IPv4-mapped IPv6 public address must be refused.
-            socket.getaddrinfo = lambda h, p, *a, **kw: [
-                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:8.8.8.8", port, 0, 0)),
-            ]
-            with self.assertRaises(subsonic.EndpointRefused):
-                subsonic.call("http://musicbox.local:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
-
-            # A hostname resolving solely to loopback connects to the verified IP and succeeds.
+            # Solely loopback succeeds.
             socket.getaddrinfo = lambda h, p, *a, **kw: [
                 (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
             ]
-            body = subsonic.call("http://musicbox.local:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
+            body = subsonic.call("http://localhost:%d" % port, {"user": "u", "password": "p"}, "ping", timeout=2)
             self.assertEqual(body["status"], "ok")
         finally:
             socket.getaddrinfo = orig
 
-    def test_redirect_to_another_host_is_refused(self):
+    def test_ambient_proxies_are_disabled_and_refused(self):
+        req = urllib.request.Request(BASE + "/rest/ping")
+        req.set_proxy("127.0.0.1:9999", "http")
+        with self.assertRaises(subsonic.EndpointRefused):
+            subsonic._LoopbackHTTPHandler().http_open(req)
+
+        req_https = urllib.request.Request("https://music.example.com/rest/ping")
+        req_https.set_proxy("127.0.0.1:9999", "https")
+        with self.assertRaises(subsonic.EndpointRefused):
+            subsonic._DeadlineHTTPSHandler().https_open(req_https)
+
+        req_kodi = urllib.request.Request(BASE + "/jsonrpc")
+        req_kodi.set_proxy("127.0.0.1:9999", "http")
+        with self.assertRaises(subsonic.EndpointRefused):
+            subsonic._PrivateHTTPHandler().http_open(req_kodi)
+
+    def test_redirect_must_be_strictly_same_origin(self):
         Handler.routes["/rest/hop"] = (302, {"Location": "http://localhost:%d/rest/ok" % SERVER.server_address[1]}, b"")
         Handler.routes["/rest/hop_https"] = (302, {"Location": "https://evil.example.com/rest/ok"}, b"")
         Handler.routes["/rest/hop_proto_rel"] = (302, {"Location": "//evil.example.com/rest/ok"}, b"")
         Handler.routes["/rest/hop_port"] = (302, {"Location": "http://127.0.0.1:%d/rest/ok" % (SERVER.server_address[1] + 1)}, b"")
         Handler.routes["/rest/hop_https_non80"] = (302, {"Location": "https://127.0.0.1/rest/ok"}, b"")
-        Handler.routes["/rest/hop_https_port"] = (302, {"Location": "https://127.0.0.1:8443/rest/ok"}, b"")
-        Handler.routes["/rest/hop_userinfo"] = (302, {"Location": "https://user@127.0.0.1/rest/ok"}, b"")
+        Handler.routes["/rest/hop_userinfo"] = (302, {"Location": "http://user@127.0.0.1:%d/rest/ok" % SERVER.server_address[1]}, b"")
         Handler.routes["/rest/hop_file"] = (302, {"Location": "file:///etc/passwd"}, b"")
         Handler.routes["/rest/ok"] = (200, {}, b"{}")
         for path in ("/rest/hop", "/rest/hop_https", "/rest/hop_proto_rel",
-                     "/rest/hop_port", "/rest/hop_https_non80", "/rest/hop_https_port",
-                     "/rest/hop_userinfo", "/rest/hop_file"):
+                     "/rest/hop_port", "/rest/hop_https_non80", "/rest/hop_userinfo", "/rest/hop_file"):
             with self.assertRaises(urllib.error.HTTPError, msg=path):
                 subsonic.raw(BASE + path, 5)
-        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/rest/ping", "http://music.example.com/rest/ping"))
-        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "http://127.0.0.1:99999/b"))
 
-    def test_https_redirect_stays_same_origin_and_http_upgrade_is_constrained(self):
-        # HTTPS redirects must stay strictly on the same origin (scheme, host, port).
+        # Strictly same-origin: even HTTP->HTTPS scheme change is refused.
         self.assertTrue(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com/b"))
         self.assertTrue(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com:443/b"))
         self.assertTrue(subsonic._is_safe_redirect("https://music.example.com:8443/a", "https://music.example.com:8443/b"))
         self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com:8443/b"))
-        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com:8443/a", "https://music.example.com/b"))
-        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com:0/b"))
-        self.assertFalse(subsonic._is_safe_redirect("https://[fe80::1]/a", "https://[fe80::1]:8443/b"))
-
-        # HTTP-to-HTTPS upgrade is explicitly constrained to default port 80 -> 443 on the same host.
-        self.assertTrue(subsonic._is_safe_redirect("http://127.0.0.1/a", "https://127.0.0.1/b"))
-        self.assertTrue(subsonic._is_safe_redirect("http://127.0.0.1:80/a", "https://127.0.0.1:443/b"))
-        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1/a", "https://127.0.0.1:8443/b"))
-        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1/b"))
-        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1:4533/b"))
-        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1:8443/b"))
+        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/a", "http://music.example.com/b"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1/a", "https://127.0.0.1/b"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:80/a", "https://127.0.0.1:443/b"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "http://127.0.0.1:99999/b"))
 
     def test_https_redirect_to_different_port_is_refused_end_to_end(self):
         cert, key = _make_test_cert(self)
@@ -196,8 +359,8 @@ class HttpsRule(unittest.TestCase):
 
         orig_opener = subsonic._opener
         subsonic._opener = urllib.request.build_opener(
-            subsonic._HttpsOnlyProxyHandler,
-            subsonic._PrivateHTTPHandler,
+            urllib.request.ProxyHandler({}),
+            subsonic._LoopbackHTTPHandler,
             subsonic._DeadlineHTTPSHandler(context=cli_ctx),
             subsonic._NoRedirects,
         )
@@ -226,18 +389,76 @@ class HttpsRule(unittest.TestCase):
             subsonic.raw(BASE + "/rest/loop", 5)
         self.assertIn("too many redirects", str(cm.exception))
 
-    def test_kodi_controller_enforces_private_boundary(self):
-        with self.assertRaises(subsonic.EndpointRefused):
-            kodi.rpc({"url": "http://203.0.113.5:8080", "user": "u", "password": "p"}, "Player.GetActivePlayers", timeout=2)
+    def test_kodi_controller_enforces_rfc1918_and_validates_jsonrpc(self):
+        # Link-local, CGNAT, and public IPs must be refused for Kodi plain HTTP.
+        for bad in ("http://203.0.113.5:8080", "http://169.254.169.254:8080",
+                    "http://100.64.0.5:8080", "http://[fe80::1]:8080"):
+            with self.assertRaises(subsonic.EndpointRefused, msg=bad):
+                kodi.rpc({"url": bad, "user": "u", "password": "p"}, "Player.GetActivePlayers", timeout=2)
+
         orig = socket.getaddrinfo
         try:
-            socket.getaddrinfo = lambda h, p, *a, **kw: [
-                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", 8080))
-            ]
-            with self.assertRaises(subsonic.EndpointRefused):
-                kodi.rpc({"url": "http://kodi.local:8080", "user": "u", "password": "p"}, "Player.GetActivePlayers", timeout=2)
+            for ip in ("203.0.113.5", "169.254.1.1", "100.64.0.1"):
+                socket.getaddrinfo = lambda h, p, *a, _ip=ip, **kw: [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (_ip, 8080))
+                ]
+                with self.assertRaises(subsonic.EndpointRefused, msg=ip):
+                    kodi.rpc({"url": "http://kodi.local:8080", "user": "u", "password": "p"},
+                             "Player.GetActivePlayers", timeout=2)
         finally:
             socket.getaddrinfo = orig
+
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        # Redirect maps to EndpointRefused("redirected")
+        Handler.routes["/jsonrpc"] = (302, {"Location": "/other"}, b"")
+        with self.assertRaises(subsonic.EndpointRefused):
+            kodi.rpc(ctl, "Player.GetActivePlayers", timeout=2)
+
+        # Declared oversized Content-Length fast-fails with TooLarge
+        Handler.routes["/jsonrpc"] = (200, {"Content-Length": str(kodi.MAX_REPLY_BYTES + 1)}, b"")
+        with self.assertRaises(subsonic.TooLarge):
+            kodi.rpc(ctl, "Player.GetActivePlayers", timeout=2)
+
+        # Non-dict JSON rejected
+        Handler.routes["/jsonrpc"] = (200, {}, b"[1,2,3]")
+        with self.assertRaises(RuntimeError):
+            kodi.rpc(ctl, "Player.GetActivePlayers", timeout=2)
+
+        # JSON-RPC error rejected
+        Handler.routes["/jsonrpc"] = (200, {}, b'{"jsonrpc":"2.0","id":1,"error":{"code":-32100,"message":"failed"}}')
+        with self.assertRaises(RuntimeError) as cm:
+            kodi.rpc(ctl, "Player.GetActivePlayers", timeout=2)
+        self.assertIn("failed", str(cm.exception))
+
+        # Missing result rejected
+        Handler.routes["/jsonrpc"] = (200, {}, b'{"jsonrpc":"2.0","id":1}')
+        with self.assertRaises(RuntimeError):
+            kodi.rpc(ctl, "Player.GetActivePlayers", timeout=2)
+
+        # control() verifies return result of transport command
+        calls = [0]
+
+        def kodi_handler(_req):
+            calls[0] += 1
+            if calls[0] == 1:
+                return (200, {}, b'{"jsonrpc":"2.0","id":1,"result":[{"playerid":0,"type":"audio"}]}')
+            return (200, {}, b'{"jsonrpc":"2.0","id":1,"result":"NOT_OK"}')
+
+        Handler.routes["/jsonrpc"] = kodi_handler
+        with self.assertRaises(RuntimeError):
+            kodi.control(ctl, "stop", timeout=2)
+
+        # Valid control() succeeds
+        calls[0] = 0
+
+        def kodi_ok(_req):
+            calls[0] += 1
+            if calls[0] == 1:
+                return (200, {}, b'{"jsonrpc":"2.0","id":1,"result":[{"playerid":0,"type":"audio"}]}')
+            return (200, {}, b'{"jsonrpc":"2.0","id":1,"result":"OK"}')
+
+        Handler.routes["/jsonrpc"] = kodi_ok
+        kodi.control(ctl, "stop", timeout=2)
 
 
 class ReadCaps(unittest.TestCase):
@@ -266,10 +487,6 @@ class ReadCaps(unittest.TestCase):
         self.assertEqual(subsonic.call(BASE, {"user": "u", "password": "p"}, "ping", timeout=5)["status"], "ok")
 
     def test_redirect_intermediate_body_is_never_read(self):
-        # Raw server sends 302 headers claiming a 100 MiB body and withholds the
-        # body until the test finishes. If the client tried to drain the 302
-        # body (urllib's default HTTPRedirectHandler behaviour), it would hang
-        # and time out instead of closing the hop immediately.
         release = threading.Event()
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
@@ -322,8 +539,6 @@ class ReadCaps(unittest.TestCase):
             t.join(timeout=2)
 
     def test_redirect_streaming_oversized_intermediate_body_is_not_drained(self):
-        # Undeclared (close-delimited) multi-MiB 302 body must never be read
-        # before following the redirect, and the final cap still applies.
         Handler.routes["/rest/hop_huge"] = (302, {"Location": "/rest/ok_after"}, b"x" * (4 * 1024 * 1024))
         Handler.routes["/rest/ok_after"] = (200, {}, b"{}")
         Handler.routes["/rest/hop_big_final"] = (302, {"Location": "/rest/big_final"}, b"x" * 100000)
@@ -348,21 +563,166 @@ class ReadCaps(unittest.TestCase):
             http.client.HTTPResponse.read = orig_read
 
 
-class CoverCache(unittest.TestCase):
+class ImageSanitizer(unittest.TestCase):
+    def test_png_valid_adam7_indexed_and_metadata_stripping(self):
+        # Basic RGB + zTXt/iCCP/tEXt bombs -> stripped cleanly and idempotent
+        ztxt_bomb = b"Comment\x00\x00" + zlib.compress(b"A" * 5_000_000)
+        iccp_bomb = b"ICC\x00\x00" + zlib.compress(b"B" * 5_000_000)
+        raw_png = make_png(
+            8, 8,
+            extra_before=[(b"zTXt", ztxt_bomb), (b"iCCP", iccp_bomb)],
+            extra_after=[(b"tEXt", b"Author\x00Secret")],
+            split_idat=True,
+        )
+        res = cover.sanitize_image(raw_png)
+        self.assertIsNotNone(res)
+        ext, clean = res
+        self.assertEqual(ext, "png")
+        self.assertNotIn(b"zTXt", clean)
+        self.assertNotIn(b"iCCP", clean)
+        self.assertNotIn(b"tEXt", clean)
+        self.assertEqual(cover.sanitize_image(clean), ("png", clean))
+
+        # Adam7 interlaced
+        adam7 = make_png(13, 11, color_type=6, bit_depth=8, interlace=1)
+        self.assertEqual(cover.sanitize_image(adam7), ("png", adam7))
+
+        # Indexed with PLTE + tRNS
+        indexed = make_png(4, 4, color_type=3, bit_depth=2, plte=b"\x00\x00\x00\xff\xff\xff", trns=b"\x00\xff")
+        self.assertEqual(cover.sanitize_image(indexed), ("png", indexed))
+
+    def test_png_rejects_bombs_apng_bad_crc_non_contiguous_and_trailing(self):
+        # Pixel bomb
+        self.assertIsNone(cover.sanitize_image(make_png(2049, 10, idat_override=zlib.compress(b"\x00" * 10))))
+        # IDAT decompression bomb (claims 4x4 RGB = 52 bytes, expands to 2 MiB)
+        idat_bomb = zlib.compress(b"\x00" * (2 * 1024 * 1024))
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, idat_override=idat_bomb)))
+        # Truncated IDAT scanlines
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, idat_override=zlib.compress(b"\x00" * 10))))
+        # APNG
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, extra_before=[(b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x00")])))
+        # Bad CRC
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, bad_crc_chunk=True)))
+        # Non-contiguous IDAT
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, split_idat=True, non_contig_idat=True)))
+        # Trailing bytes after IEND
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, trailing=b"junk")))
+        # Invalid (color_type, bit_depth)
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, color_type=2, bit_depth=4, idat_override=zlib.compress(b"\x00" * 4))))
+        # PLTE on grayscale
+        self.assertIsNone(cover.sanitize_image(make_png(4, 4, color_type=0, bit_depth=8, plte=b"\x00\x00\x00")))
+
+    def test_jpeg_strips_app_and_com_and_rejects_bombs(self):
+        raw_jpg = make_jpeg(
+            16, 16,
+            extra_segments=[(0xE0, b"JFIF\x00\x01\x01"), (0xE1, b"Exif\x00\x00secret"), (0xFE, b"comment")],
+        )
+        res = cover.sanitize_image(raw_jpg)
+        self.assertIsNotNone(res)
+        ext, clean = res
+        self.assertEqual(ext, "jpg")
+        self.assertNotIn(b"Exif", clean)
+        self.assertNotIn(b"comment", clean)
+        self.assertNotIn(b"JFIF", clean)
+        self.assertEqual(cover.sanitize_image(clean), ("jpg", clean))
+
+        # Pixel bomb
+        self.assertIsNone(cover.sanitize_image(make_jpeg(3000, 100)))
+        # DNL marker
+        self.assertIsNone(cover.sanitize_image(make_jpeg(8, 8, add_dnl=True)))
+        # Duplicate SOF
+        self.assertIsNone(cover.sanitize_image(make_jpeg(8, 8, duplicate_sof=True)))
+        # > 16 SOS scans
+        self.assertIsNone(cover.sanitize_image(make_jpeg(8, 8, sos_count=17)))
+        # 12-bit precision
+        self.assertIsNone(cover.sanitize_image(make_jpeg(8, 8, precision=12)))
+        # Trailing bytes after EOI
+        self.assertIsNone(cover.sanitize_image(make_jpeg(8, 8, trailing=b"\x00")))
+
+    def test_webp_strips_metadata_and_rejects_animated_and_bombs(self):
+        # VP8 with EXIF/XMP/ICCP -> stripped & clean RIFF rebuilt
+        raw_vp8 = make_webp_vp8(
+            16, 16,
+            vp8x_flags=0x2C,  # ICCP + EXIF + XMP
+            extra_chunks=[(b"EXIF", b"secret-exif"), (b"XMP ", b"<xmp/>"), (b"ICCP", b"icc")],
+        )
+        res = cover.sanitize_image(raw_vp8)
+        self.assertIsNotNone(res)
+        ext, clean = res
+        self.assertEqual(ext, "webp")
+        self.assertNotIn(b"EXIF", clean)
+        self.assertNotIn(b"XMP ", clean)
+        self.assertNotIn(b"ICCP", clean)
+        self.assertEqual(cover.sanitize_image(clean), ("webp", clean))
+
+        # VP8L with metadata stripped
+        raw_vp8l = make_webp_vp8l(16, 16, vp8x_flags=0x08, extra_chunks=[(b"EXIF", b"xyz")])
+        res_l = cover.sanitize_image(raw_vp8l)
+        self.assertIsNotNone(res_l)
+        self.assertNotIn(b"EXIF", res_l[1])
+        self.assertEqual(cover.sanitize_image(res_l[1]), res_l)
+
+        # VP8X + ALPH + VP8 keeps ALPH and strips EXIF
+        raw_alpha = make_webp_vp8(16, 16, vp8x_flags=0x18, alph=b"\x00\x01\x02", extra_chunks=[(b"EXIF", b"abc")])
+        res_a = cover.sanitize_image(raw_alpha)
+        self.assertIsNotNone(res_a)
+        self.assertIn(b"ALPH", res_a[1])
+        self.assertNotIn(b"EXIF", res_a[1])
+        self.assertEqual(cover.sanitize_image(res_a[1]), res_a)
+
+        # Animated WebP rejected (VP8X anim bit 0x02, ANIM, ANMF)
+        self.assertIsNone(cover.sanitize_image(make_webp_vp8(16, 16, vp8x_flags=0x02)))
+        self.assertIsNone(cover.sanitize_image(make_webp_vp8(16, 16, extra_chunks=[(b"ANIM", b"\x00" * 6)])))
+        self.assertIsNone(cover.sanitize_image(make_webp_vp8(16, 16, extra_chunks=[(b"ANMF", b"\x00" * 16)])))
+        # Pixel bomb and trailing bytes rejected
+        self.assertIsNone(cover.sanitize_image(make_webp_vp8(2049, 10)))
+        self.assertIsNone(cover.sanitize_image(make_webp_vp8l(10, 2049)))
+        self.assertIsNone(cover.sanitize_image(make_webp_vp8(8, 8, trailing=b"x")))
+
+    def test_gif_strips_extensions_and_rejects_multiframe_and_bombs(self):
+        raw_gif = make_gif(
+            4, 4,
+            gce=b"\x00\x00\x00\x00",
+            extra_ext=[(0xFE, b"\x06secret"), (0xFF, b"\x0bNETSCAPE2.0")],
+        )
+        res = cover.sanitize_image(raw_gif)
+        self.assertIsNotNone(res)
+        ext, clean = res
+        self.assertEqual(ext, "gif")
+        self.assertNotIn(b"secret", clean)
+        self.assertNotIn(b"NETSCAPE", clean)
+        self.assertIn(b"\x21\xf9\x04", clean)
+        self.assertEqual(cover.sanitize_image(clean), ("gif", clean))
+
+        # Multi-frame rejected
+        self.assertIsNone(cover.sanitize_image(make_gif(4, 4, frames=2)))
+        # Pixel bomb rejected
+        self.assertIsNone(cover.sanitize_image(make_gif(2049, 4)))
+        # Bad LZW min code size rejected
+        self.assertIsNone(cover.sanitize_image(make_gif(4, 4, lzw_min=1)))
+        self.assertIsNone(cover.sanitize_image(make_gif(4, 4, lzw_min=9)))
+        # Trailing bytes rejected
+        self.assertIsNone(cover.sanitize_image(make_gif(4, 4, trailing=b"x")))
+
+
+class CoverCacheAndWorker(unittest.TestCase):
     cfg = {"user": "u", "password": "p"}
 
     def setUp(self):
-        for f in os.listdir(poll.COVER_DIR) if os.path.isdir(poll.COVER_DIR) else []:
-            os.unlink(os.path.join(poll.COVER_DIR, f))
+        if os.path.isdir(cover.COVER_DIR):
+            for f in os.listdir(cover.COVER_DIR):
+                p = os.path.join(cover.COVER_DIR, f)
+                if os.path.islink(p) or os.path.isfile(p):
+                    os.unlink(p)
 
     def test_oversized_cover_is_not_written(self):
-        Handler.routes["/rest/getCoverArt"] = (200, {}, PNG + b"x" * subsonic.MAX_COVER_BYTES)
-        self.assertEqual(poll.cover_path(BASE, self.cfg, "big", 5), "")
-        self.assertEqual(os.listdir(poll.COVER_DIR) if os.path.isdir(poll.COVER_DIR) else [], [])
+        Handler.routes["/rest/getCoverArt"] = (200, {}, VALID_PNG + b"x" * subsonic.MAX_COVER_BYTES)
+        self.assertEqual(cover.fetch_and_cache(BASE, self.cfg, "big", 5), "")
+        self.assertEqual(os.listdir(cover.COVER_DIR) if os.path.isdir(cover.COVER_DIR) else [], [])
 
     def test_redirected_cover_skips_intermediate_body_and_caps_final(self):
         Handler.routes["/rest/getCoverArt"] = (302, {"Location": "/rest/art_final"}, b"x" * (4 * 1024 * 1024))
-        Handler.routes["/rest/art_final"] = (200, {}, PNG + b"x" * subsonic.MAX_COVER_BYTES)
+        Handler.routes["/rest/art_final"] = (200, {}, VALID_PNG + b"x" * subsonic.MAX_COVER_BYTES)
         read_statuses = []
         orig_read = http.client.HTTPResponse.read
 
@@ -372,34 +732,131 @@ class CoverCache(unittest.TestCase):
 
         http.client.HTTPResponse.read = spy_read
         try:
-            self.assertEqual(poll.cover_path(BASE, self.cfg, "big-redir", 5), "")
-            self.assertEqual(os.listdir(poll.COVER_DIR) if os.path.isdir(poll.COVER_DIR) else [], [])
+            self.assertEqual(cover.fetch_and_cache(BASE, self.cfg, "big-redir", 5), "")
+            self.assertEqual(os.listdir(cover.COVER_DIR) if os.path.isdir(cover.COVER_DIR) else [], [])
             self.assertEqual(read_statuses, [(200, subsonic.MAX_COVER_BYTES + 1)])
         finally:
             http.client.HTTPResponse.read = orig_read
 
     def test_non_image_is_not_written(self):
         Handler.routes["/rest/getCoverArt"] = (200, {}, b"<html>not art</html>")
-        self.assertEqual(poll.cover_path(BASE, self.cfg, "html", 5), "")
-        self.assertEqual(os.listdir(poll.COVER_DIR) if os.path.isdir(poll.COVER_DIR) else [], [])
+        self.assertEqual(cover.fetch_and_cache(BASE, self.cfg, "html", 5), "")
+        self.assertEqual(os.listdir(cover.COVER_DIR) if os.path.isdir(cover.COVER_DIR) else [], [])
 
-    def test_normal_cover_is_cached(self):
-        Handler.routes["/rest/getCoverArt"] = (200, {}, PNG + b"x" * 1000)
-        path = poll.cover_path(BASE, self.cfg, "al-1", 5)
-        self.assertTrue(path.endswith("al-1.img"))
-        self.assertEqual(os.path.getsize(path), 1008)
+    def test_valid_cover_is_sanitized_hashed_and_revalidated_on_read(self):
+        dirty_png = make_png(4, 4, extra_after=[(b"tEXt", b"k\x00secret")])
+        Handler.routes["/rest/getCoverArt"] = (200, {}, dirty_png)
+        uri = cover.fetch_and_cache(BASE, self.cfg, "al-1", 5)
+        expected_hash = hashlib.sha256(b"al-1").hexdigest()[:32]
+        self.assertTrue(uri.startswith("file:///"))
+        self.assertTrue(uri.endswith("/%s.png" % expected_hash))
+        stored = os.path.join(cover.COVER_DIR, expected_hash + ".png")
+        st = os.lstat(stored)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(cover.COVER_DIR).st_mode), 0o700)
+        with open(stored, "rb") as f:
+            self.assertNotIn(b"secret", f.read())
 
-    def test_cache_is_capped_by_total_size_and_by_count(self):
-        os.makedirs(poll.COVER_DIR, exist_ok=True)
+        # Tampering the cached file fails re-validation on read
+        with open(stored, "ab") as f:
+            f.write(b"tamper")
+        self.assertEqual(cover.cached_cover_uri("al-1"), "")
+
+        # Legacy .img files are never reused
+        with open(os.path.join(cover.COVER_DIR, "al-1.img"), "wb") as f:
+            f.write(VALID_PNG)
+        self.assertEqual(cover.cached_cover_uri("al-1"), "")
+
+    def test_cache_prune_caps_size_count_and_cleans_stale_tmp_and_legacy_img(self):
+        subsonic.ensure_safe_dir(cover.COVER_DIR, 0o700)
         for i in range(6):
-            p = os.path.join(poll.COVER_DIR, "c%d.img" % i)
+            p = os.path.join(cover.COVER_DIR, "%032x.png" % i)
             with open(p, "wb") as f:
                 f.write(b"x" * 1000)
             os.utime(p, (1000 + i, 1000 + i))
-        poll.prune(poll.COVER_DIR, ".img", 100, 3500)                 # size cap: 3 newest stay
-        self.assertEqual(sorted(os.listdir(poll.COVER_DIR)), ["c3.img", "c4.img", "c5.img"])
-        poll.prune(poll.COVER_DIR, ".img", 2, 10 ** 9)                # count cap: 2 newest stay
-        self.assertEqual(sorted(os.listdir(poll.COVER_DIR)), ["c4.img", "c5.img"])
+        stale_tmp = os.path.join(cover.COVER_DIR, ".old.tmp")
+        with open(stale_tmp, "wb") as f:
+            f.write(b"tmp")
+        os.utime(stale_tmp, (100, 100))
+        legacy_img = os.path.join(cover.COVER_DIR, "legacy.img")
+        with open(legacy_img, "wb") as f:
+            f.write(b"img")
+
+        cover.prune(cover.COVER_DIR, 100, 3500)
+        self.assertEqual(
+            sorted(os.listdir(cover.COVER_DIR)),
+            ["%032x.png" % i for i in (3, 4, 5)],
+        )
+        cover.prune(cover.COVER_DIR, 2, 10 ** 9)
+        self.assertEqual(
+            sorted(os.listdir(cover.COVER_DIR)),
+            ["%032x.png" % i for i in (4, 5)],
+        )
+
+    def test_poll_never_downloads_covers_and_worker_caches_asynchronously(self):
+        write_config(url=BASE)
+        if os.path.exists(subsonic.ENDPOINT_FILE):
+            os.unlink(subsonic.ENDPOINT_FILE)
+        Handler.hits.clear()
+        Handler.routes["/rest/getNowPlaying"] = (
+            200,
+            {},
+            json.dumps({
+                "subsonic-response": {
+                    "status": "ok",
+                    "nowPlaying": {
+                        "entry": [{
+                            "id": "s-1",
+                            "albumId": "alb/1?x=2",
+                            "coverArt": "cov-async-1",
+                            "playerName": "Phone",
+                            "title": "Track\x00\nOne",
+                            "artist": "Artist\x07",
+                            "album": "Album",
+                            "duration": 180,
+                            "positionMs": 5000,
+                            "state": "playing",
+                        }]
+                    },
+                }
+            }).encode(),
+        )
+        Handler.routes["/rest/getSong"] = (200, {}, b'{"subsonic-response":{"status":"ok","song":{"id":"s-1"}}}')
+        Handler.routes["/rest/getCoverArt"] = (200, {}, VALID_PNG)
+
+        env = os.environ.copy()
+        p1 = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        d1 = json.loads(p1.stdout)
+        self.assertTrue(d1["ok"])
+        self.assertEqual(Handler.hits.get("/rest/getCoverArt", 0), 0)
+        sess = d1["sessions"][0]
+        self.assertEqual(sess["cover"], "")
+        self.assertEqual(sess["cover_id"], "cov-async-1")
+        self.assertEqual(sess["title"], "TrackOne")
+        self.assertEqual(sess["artist"], "Artist")
+        self.assertIn("/app/#/album/alb%2F1%3Fx%3D2/show", sess["web_url"])
+
+        # Async cover worker downloads and caches it
+        pc = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh"), "cover", "cov-async-1"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        dc = json.loads(pc.stdout)
+        self.assertTrue(dc["ok"])
+        self.assertTrue(dc["cover"].startswith("file:///"))
+        self.assertEqual(Handler.hits.get("/rest/getCoverArt", 0), 1)
+
+        # Next poll sees the cached cover URI with zero cover network I/O
+        p2 = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        d2 = json.loads(p2.stdout)
+        self.assertEqual(d2["sessions"][0]["cover"], dc["cover"])
+        self.assertEqual(Handler.hits.get("/rest/getCoverArt", 0), 1)
 
 
 _TEST_CERT_PATHS = None
@@ -470,6 +927,42 @@ class WallClockDeadlines(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 subsonic.raw(BASE + "/rest/ok", t)
 
+    def test_dns_resolution_enforces_wall_clock_deadline(self):
+        orig = socket.getaddrinfo
+        gate = threading.Event()
+
+        def slow_dns(host, port, *a, **kw):
+            gate.wait(5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        socket.getaddrinfo = slow_dns
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                subsonic._resolve_with_deadline("slow.example.invalid", 443, time.monotonic() + 0.25)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8)
+        finally:
+            gate.set()
+            socket.getaddrinfo = orig
+
+    def test_tls_handshake_enforces_wall_clock_deadline(self):
+        # Raw TCP server accepts connection and never completes TLS handshake.
+        def hang_tls(conn, stop):
+            stop.wait(5)
+
+        srv, port, stop, thread = _start_raw_tcp_server(hang_tls, max_conns=2)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                subsonic.raw("https://127.0.0.1:%d/fast" % port, timeout=0.35)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, "hung TLS handshake exceeded deadline: %.2fs" % elapsed)
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
     def test_slow_headers_enforce_wall_clock_deadline(self):
         def handle(conn, stop):
             conn.recv(4096)
@@ -485,7 +978,7 @@ class WallClockDeadlines(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 subsonic.raw("http://127.0.0.1:%d/slow-hdr" % port, timeout=0.35)
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 1.0, "slow headers exceeded wall-clock deadline: %.2fs" % elapsed)
+            self.assertLess(elapsed, 1.0)
         finally:
             stop.set()
             srv.close()
@@ -506,7 +999,7 @@ class WallClockDeadlines(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 subsonic.raw("http://127.0.0.1:%d/slow-body" % port, timeout=0.35)
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 1.0, "slow body exceeded wall-clock deadline: %.2fs" % elapsed)
+            self.assertLess(elapsed, 1.0)
         finally:
             stop.set()
             srv.close()
@@ -527,7 +1020,7 @@ class WallClockDeadlines(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 subsonic.raw("http://127.0.0.1:%d/slow-chunked" % port, timeout=0.35)
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 1.0, "slow chunked body exceeded wall-clock deadline: %.2fs" % elapsed)
+            self.assertLess(elapsed, 1.0)
         finally:
             stop.set()
             srv.close()
@@ -547,7 +1040,7 @@ class WallClockDeadlines(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 subsonic.raw("http://127.0.0.1:%d/hop" % port, timeout=0.35)
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 0.9, "slow redirect chain exceeded wall-clock deadline: %.2fs" % elapsed)
+            self.assertLess(elapsed, 0.9)
         finally:
             stop.set()
             srv.close()
@@ -580,8 +1073,8 @@ class WallClockDeadlines(unittest.TestCase):
         srv, port, stop, thread = _start_raw_tcp_server(handle, max_conns=4, ssl_ctx=srv_ctx)
         orig_opener = subsonic._opener
         subsonic._opener = urllib.request.build_opener(
-            subsonic._HttpsOnlyProxyHandler,
-            subsonic._PrivateHTTPHandler,
+            urllib.request.ProxyHandler({}),
+            subsonic._LoopbackHTTPHandler,
             subsonic._DeadlineHTTPSHandler(context=cli_ctx),
             subsonic._NoRedirects,
         )
@@ -592,7 +1085,7 @@ class WallClockDeadlines(unittest.TestCase):
                 with self.assertRaises(TimeoutError, msg=path):
                     subsonic.raw("https://127.0.0.1:%d%s" % (port, path), timeout=0.35)
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 1.0, "HTTPS %s exceeded deadline: %.2fs" % (path, elapsed))
+                self.assertLess(elapsed, 1.0)
         finally:
             subsonic._opener = orig_opener
             stop.set()
@@ -618,11 +1111,254 @@ class WallClockDeadlines(unittest.TestCase):
                     timeout=0.35,
                 )
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 1.0, "kodi slow body exceeded wall-clock deadline: %.2fs" % elapsed)
+            self.assertLess(elapsed, 1.0)
         finally:
             stop.set()
             srv.close()
             thread.join(timeout=2)
+
+
+class FailoverStateAndDataCaps(unittest.TestCase):
+    def test_unwritable_endpoint_json_never_recurses(self):
+        # Write a sticky public endpoint, then make STATE_DIR read-only (0o500).
+        subsonic.save_json(subsonic.ENDPOINT_FILE, {"which": "public", "since": time.time()})
+        os.chmod(subsonic.STATE_DIR, 0o500)
+        calls = []
+        orig_call = subsonic.call
+
+        def fail_call(base, cfg, endpoint, **kw):
+            calls.append(base)
+            raise OSError("offline")
+
+        subsonic.call = fail_call
+        try:
+            cfg = {"user": "u", "password": "p", "url": BASE, "public_url": "https://music.example.com"}
+            with self.assertRaises(OSError):
+                subsonic.pick_endpoint(cfg)
+            # Each configured endpoint tried at most ONCE, zero recursion.
+            self.assertEqual(calls, ["https://music.example.com", BASE])
+        finally:
+            subsonic.call = orig_call
+            os.chmod(subsonic.STATE_DIR, 0o700)
+
+    def test_future_endpoint_timestamp_is_ignored(self):
+        subsonic.save_json(subsonic.ENDPOINT_FILE, {"which": "public", "since": time.time() + 99999})
+        cfg = {"user": "u", "password": "p", "url": BASE, "public_url": "https://music.example.com"}
+        on_public, _st, order = subsonic.endpoint_order(cfg)
+        self.assertFalse(on_public)
+        self.assertEqual([w for w, _, _ in order], ["lan", "public"])
+
+    def test_symlink_safe_state_writes_and_reads(self):
+        with tempfile.TemporaryDirectory() as d:
+            victim = os.path.join(d, "victim.txt")
+            with open(victim, "w") as f:
+                f.write("untouched")
+
+            # Symlinked target directory and symlinked ancestor directory are refused
+            link_dir = os.path.join(d, "linkdir")
+            os.symlink(d, link_dir)
+            self.assertFalse(subsonic.atomic_write_bytes(os.path.join(link_dir, "state.json"), b"{}"))
+            self.assertFalse(subsonic.atomic_write_bytes(os.path.join(link_dir, "sub", "state.json"), b"{}"))
+
+            # World-writable non-sticky ancestor directory is refused
+            ww_dir = os.path.join(d, "worldw")
+            os.mkdir(ww_dir, 0o700)
+            os.chmod(ww_dir, 0o777)
+            try:
+                self.assertFalse(subsonic.atomic_write_bytes(os.path.join(ww_dir, "sub", "state.json"), b"{}"))
+            finally:
+                os.chmod(ww_dir, 0o700)
+
+            # Symlinked state file is replaced safely without following or clobbering victim
+            safe_dir = os.path.join(d, "safe")
+            os.mkdir(safe_dir, 0o700)
+            link_file = os.path.join(safe_dir, "endpoint.json")
+            os.symlink(victim, link_file)
+            self.assertIsNone(subsonic.read_safe_file(link_file))
+            self.assertTrue(subsonic.atomic_write_bytes(link_file, b'{"ok":true}'))
+            self.assertFalse(os.path.islink(link_file))
+            with open(victim) as f:
+                self.assertEqual(f.read(), "untouched")
+
+            # Non-regular file (FIFO) refused without blocking
+            fifo = os.path.join(safe_dir, "pipe.json")
+            os.mkfifo(fifo)
+            self.assertIsNone(subsonic.read_safe_file(fifo))
+
+    def test_public_endpoint_never_probes_plain_http_kodi_hostname(self):
+        cert, key = _make_test_cert(self)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(cert, key)
+        cli_ctx = ssl.create_default_context(cafile=cert)
+
+        tls_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls_srv.socket = srv_ctx.wrap_socket(tls_srv.socket, server_side=True)
+        port = tls_srv.server_address[1]
+        t = threading.Thread(target=tls_srv.serve_forever, daemon=True)
+        t.start()
+
+        Handler.routes["/rest/getNowPlaying"] = (
+            200, {},
+            json.dumps({
+                "subsonic-response": {
+                    "status": "ok",
+                    "nowPlaying": {
+                        "entry": [{
+                            "id": "s-pub",
+                            "playerName": "KodiBox",
+                            "title": "Song",
+                            "duration": 200,
+                            "positionMs": 1000,
+                            "state": "playing",
+                        }]
+                    },
+                }
+            }).encode(),
+        )
+        Handler.routes["/rest/getSong"] = (200, {}, b'{"subsonic-response":{"status":"ok","song":{}}}')
+
+        kodi_probed = [False]
+        orig_kodi = kodi.is_playing
+        orig_opener = subsonic._opener
+        subsonic._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            subsonic._LoopbackHTTPHandler,
+            subsonic._DeadlineHTTPSHandler(context=cli_ctx),
+            subsonic._NoRedirects,
+        )
+        kodi.is_playing = lambda *a, **kw: (kodi_probed.__setitem__(0, True), True)[1]
+        try:
+            write_config(
+                public_url="https://127.0.0.1:%d" % port,
+                controllers=[{
+                    "player": "KodiBox",
+                    "type": "kodi",
+                    "url": "http://kodi-hostname.local:8080",
+                    "user": "k",
+                    "password": "p",
+                }],
+            )
+            if os.path.exists(subsonic.ENDPOINT_FILE):
+                os.unlink(subsonic.ENDPOINT_FILE)
+
+            import io
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            sys.stdout = buf
+            try:
+                poll.main()
+            finally:
+                sys.stdout = old_stdout
+            data = json.loads(buf.getvalue())
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["endpoint"], "public")
+            self.assertFalse(kodi_probed[0], "plain-HTTP Kodi hostname was probed while on public endpoint!")
+            self.assertFalse(data["sessions"][0]["controllable"])
+            self.assertIn("LAN-only", data["sessions"][0]["control_error"])
+        finally:
+            kodi.is_playing = orig_kodi
+            subsonic._opener = orig_opener
+            tls_srv.shutdown()
+            tls_srv.server_close()
+            t.join(timeout=2)
+
+    def test_poll_caps_sessions_strings_reports_subsonic_rejection_and_cools_down_getsong(self):
+        write_config(url=BASE)
+        if os.path.exists(subsonic.ENDPOINT_FILE):
+            os.unlink(subsonic.ENDPOINT_FILE)
+        if os.path.exists(poll.STARRED_FILE):
+            os.unlink(poll.STARRED_FILE)
+
+        # Subsonic RuntimeError reported cleanly instead of "unreachable"
+        Handler.routes["/rest/getNowPlaying"] = (
+            200, {},
+            b'{"subsonic-response":{"status":"failed","error":{"code":70,"message":"item not found"}}}',
+        )
+        p_err = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=os.environ.copy(), capture_output=True, text=True,
+        )
+        self.assertNotEqual(p_err.returncode, 0)
+        self.assertEqual(json.loads(p_err.stdout)["error"], "item not found")
+
+        # 30 sessions capped at 20, long strings capped at 200, failing getSong enters cooldown
+        entries = [
+            {
+                "id": "song-%d" % i,
+                "albumId": "alb %d/x" % i,
+                "playerName": "P" * 300,
+                "title": "T" * 300,
+                "artist": "A" * 300,
+                "album": "B" * 300,
+                "duration": 200,
+                "positionMs": 1000 + i,
+                "state": "playing",
+            }
+            for i in range(30)
+        ]
+        Handler.hits.clear()
+        Handler.routes["/rest/getNowPlaying"] = (
+            200, {},
+            json.dumps({"subsonic-response": {"status": "ok", "nowPlaying": {"entry": entries}}}).encode(),
+        )
+        Handler.routes["/rest/getSong"] = (500, {}, b"err")
+
+        p1 = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=os.environ.copy(), capture_output=True, text=True, check=True,
+        )
+        d1 = json.loads(p1.stdout)
+        self.assertEqual(len(d1["sessions"]), poll.MAX_SESSIONS)
+        s0 = d1["sessions"][0]
+        self.assertEqual(len(s0["title"]), 200)
+        self.assertEqual(len(s0["artist"]), 200)
+        self.assertEqual(len(s0["player"]), 200)
+        self.assertIn("%20", s0["web_url"])
+        self.assertIn("%2F", s0["web_url"])
+        hits_after_first = Handler.hits.get("/rest/getSong", 0)
+        self.assertEqual(hits_after_first, poll.MAX_SESSIONS)
+
+        # Second immediate poll skips getSong due to failure cooldown!
+        subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh")],
+            env=os.environ.copy(), capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(Handler.hits.get("/rest/getSong", 0), hits_after_first)
+
+    def test_star_enforces_cache_cap_and_reports_rejection(self):
+        write_config(url=BASE)
+        if os.path.exists(subsonic.ENDPOINT_FILE):
+            os.unlink(subsonic.ENDPOINT_FILE)
+
+        # Pre-seed oversized starred.json (> STARRED_CACHE_MAX)
+        big_cache = {
+            "old-%d" % i: {"starred": True, "ts": 1000.0 + i}
+            for i in range(subsonic.STARRED_CACHE_MAX + 50)
+        }
+        subsonic.save_json(poll.STARRED_FILE, big_cache)
+
+        Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+        Handler.routes["/rest/star"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+        p = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh"), "star", "new-song"],
+            env=os.environ.copy(), capture_output=True, text=True, check=True,
+        )
+        self.assertTrue(json.loads(p.stdout)["ok"])
+        after = subsonic.load_json(poll.STARRED_FILE, {})
+        self.assertEqual(len(after), subsonic.STARRED_CACHE_MAX)
+        self.assertTrue(after["new-song"]["starred"])
+
+        # Subsonic rejection reported cleanly
+        Handler.routes["/rest/star"] = (
+            200, {},
+            b'{"subsonic-response":{"status":"failed","error":{"code":70,"message":"song missing"}}}',
+        )
+        p2 = subprocess.run(
+            ["bash", os.path.join(HERE, "backend.sh"), "star", "missing-song"],
+            env=os.environ.copy(), capture_output=True, text=True,
+        )
+        self.assertNotEqual(p2.returncode, 0)
+        self.assertEqual(json.loads(p2.stdout)["error"], "song missing")
 
 
 if __name__ == "__main__":

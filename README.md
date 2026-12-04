@@ -20,7 +20,7 @@ Create `~/.config/omarchy-navidrome/config.json`:
 
 ```json
 {
-  "url": "http://192.168.1.10:4533",
+  "url": "https://navidrome.lan:4533",
   "public_url": "https://navidrome.example.com",
   "user": "you",
   "password": "...",
@@ -28,7 +28,7 @@ Create `~/.config/omarchy-navidrome/config.json`:
     {
       "player": "KodiNavidrome",
       "type": "kodi",
-      "url": "http://192.168.1.20:8080",
+      "url": "http://192.168.50.20:8080",
       "user": "kodi-web-user",
       "password": "kodi-web-password"
     }
@@ -40,10 +40,10 @@ Create `~/.config/omarchy-navidrome/config.json`:
 
 | Key | Meaning |
 |-----|---------|
-| `url` | LAN address, polled all day. Keep this local — see below. Plain `http://` is accepted here only when the actual connected address is private or loopback (enforced on the socket before credentials are sent); anything else must be `https://`. |
-| `public_url` | Optional. Used only when the LAN address is unreachable, so the widget keeps working away from home. **Must be `https://`** — a plain HTTP address is refused. |
-| `user` / `password` | Navidrome login. Sent as Subsonic token auth (`md5(password + salt)`, fresh salt per request), never as the password itself. |
-| `controllers` | Optional. One entry per client you want to control. |
+| `url` | Primary/LAN address, polled all day. Must be `https://` for any non-loopback destination; plain `http://` is accepted here **only** for loopback (`127.0.0.0/8`, `::1`, enforced on the socket before credentials are sent). |
+| `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. **Must be `https://`** — plain HTTP is always refused. |
+| `user` / `password` | Navidrome login. Sent as Subsonic token auth (`md5(password + salt)`, fresh CSPRNG salt per request via `secrets`), never as the password itself. |
+| `controllers` | Optional. One entry per client you want to control. Plain `http://` is restricted to loopback or RFC 1918 / IPv6 ULA addresses (never link-local or CGNAT), and plain-HTTP controllers are never probed while on the `public` endpoint. |
 
 ### Controllers
 
@@ -109,26 +109,37 @@ one good poll clears it.
 
 ## Security
 
-- **Credentials and HTTPS.** Every request carries your user name, a fresh salt
-  and `md5(password + salt)` in its query string. Over plain HTTP those can be
-  read in transit and the password guessed offline, so `public_url` must be
-  `https://`, and plain `http://` for `url` (or a Kodi controller) is enforced
-  at the socket connection layer: DNS is resolved once, every resolved address
-  and the connected peer must be private or loopback before any authentication
-  data is sent (hostnames are never trusted by spelling). Any other destination
-  is rejected and reported, e.g. `public_url must be https`. HTTPS redirects
-  are followed only on the exact same origin (scheme, host, and port); plain
-  HTTP redirects stay on the same origin or upgrade from default port 80 to
-  HTTPS on port 443 of the same host.
-- **Bounded reads and wall-clock deadlines.** API answers are read up to 1 MiB
-  and cover art up to 2 MiB; a larger answer is dropped before it is parsed or
-  written, and intermediate redirect responses are closed immediately without
-  reading their bodies (capped at 5 hops). Every request enforces an end-to-end
-  wall-clock deadline across connection, TLS handshake, redirects, response
-  headers, and body reads so slow-trickle servers cannot stall polls, backed by
-  a poll process watchdog in the service. Cached covers must look like an image
-  (JPEG, PNG, GIF, WebP), and the cache is capped at 100 files and 32 MiB,
-  oldest evicted first. Replies from a controlled client are capped at 1 MiB.
+- **Credentials and HTTPS.** Every Subsonic request carries your user name, a
+  fresh CSPRNG salt (`secrets.token_hex`) and `md5(password + salt)` in its
+  query string. Over plain HTTP those can be read in transit and guessed
+  offline, so `public_url` and every non-loopback `url` must use verified
+  `https://`. Plain `http://` for Subsonic `url` is restricted strictly to
+  loopback (`127.0.0.0/8`, `::1`); plain `http://` for a Kodi LAN controller is
+  restricted to loopback, RFC 1918, or IPv6 ULA (never link-local or CGNAT),
+  and plain-HTTP Kodi controllers are never probed while on the `public`
+  endpoint. DNS is resolved once under a wall-clock deadline, every resolved
+  address and the connected peer must satisfy the boundary before any data is
+  sent, ambient HTTP/HTTPS proxies are disabled and refused, and redirects are
+  followed only on the exact same origin (scheme, host, and port).
+- **Bounded reads, deadlines, and watchdogs.** API answers and Kodi JSON-RPC
+  replies are capped at 1 MiB, cover art at 2 MiB, and sessions at 20 (with
+  control characters stripped and strings capped at 200 chars). Intermediate
+  redirect bodies are closed immediately without reading (capped at 5 hops).
+  Each backend command shares a single end-to-end wall-clock deadline across
+  DNS resolution, TCP connect, non-blocking TLS handshake, redirects, headers,
+  and body reads, wrapped by `timeout -k 2` in `backend.sh` and process
+  watchdogs in `NavidromeService.qml`.
+- **Sanitized async cover art & safe state storage.** `poll.py` never does
+  cover-art network I/O; missing covers are fetched asynchronously by
+  `backend.sh cover <coverId>` (`cover.py`) with a 5-minute negative-cache
+  cooldown. Images (PNG, JPEG, WebP, GIF) are structurally validated (≤ 2048 px
+  per side, ≤ 4,194,304 pixels, non-animated, exact EOF, PNG CRC + bounded IDAT
+  decompression), stripped of all ancillary/EXIF/XMP/ICC/comment metadata,
+  stored under SHA-256 hashed `<hash>.<ext>` names inside `0o700` symlink-safe
+  directories using `0o600` `O_CREAT|O_EXCL|O_NOFOLLOW` atomic writes, and
+  re-validated on read. `Panel.qml` gates `Image.source` on strict local
+  `file:///.../<32-hex>.<ext>` URIs, sets both `sourceSize.width` and
+  `sourceSize.height`, and gates `Qt.openUrlExternally` on `https?://`.
 - **Plain text only.** Titles, artists, albums, player names and error text come
   from a server or client, so every `Text` element sets
   `textFormat: Text.PlainText`; nothing is ever interpreted as markup.
@@ -189,6 +200,7 @@ its config and never edits it.
 ./backend.sh control KodiNavidrome stop
 ./backend.sh star <songId>                    # favourite a track
 ./backend.sh unstar <songId>
+./backend.sh cover <coverId>                  # fetch & sanitize cover art
 ```
 
 Failures are distinct on purpose — `not configured`, `unreachable`,

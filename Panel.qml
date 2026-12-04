@@ -68,6 +68,20 @@ Panel {
     return m + ":" + (x < 10 ? "0" : "") + x
   }
 
+  // Only pass locally cached, sanitized SHA-256 cover URIs to Qt Image.
+  function safeCoverUri(u) {
+    if (typeof u !== "string" || u === "") return ""
+    if (!/^file:\/\/\/[^\x00-\x1f?#]+\/[0-9a-f]{32}\.(png|jpg|webp|gif)$/.test(u)) return ""
+    if (/[\\]|(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c/i.test(u)) return ""
+    return u
+  }
+
+  // Only allow http(s) URLs to be handed to the external browser.
+  function safeWebUrl(u) {
+    if (typeof u !== "string" || u === "") return ""
+    return /^https?:\/\/[^\s\x00-\x1f]+$/i.test(u) ? u : ""
+  }
+
   NavidromeService {
     id: nd
     refreshIntervalSec: (root.settings && root.settings.refreshIntervalSec) ? root.settings.refreshIntervalSec : 5
@@ -243,18 +257,21 @@ Panel {
               spacing: Style.space(6)
 
               readonly property bool busy: nd.busyKey.indexOf(modelData.player + "/") === 0
+              readonly property string coverUri: root.safeCoverUri(modelData.cover)
+              readonly property string safeUrl: root.safeWebUrl(modelData.web_url)
 
               RowLayout {
                 Layout.fillWidth: true
                 spacing: Style.space(10)
 
                 Image {
-                  visible: !!modelData.cover
-                  source: modelData.cover ? "file://" + modelData.cover : ""
+                  visible: coverUri !== ""
+                  source: coverUri
                   Layout.alignment: Qt.AlignTop
                   Layout.preferredWidth: Style.space(64)
                   Layout.preferredHeight: Style.space(64)
                   sourceSize.width: Style.space(128)
+                  sourceSize.height: Style.space(128)
                   fillMode: Image.PreserveAspectFit
                   smooth: true
                   asynchronous: true
@@ -271,21 +288,23 @@ Panel {
                     textFormat: Text.PlainText
                     Layout.fillWidth: true
                     text: modelData.title
-                    color: titleMouse.containsMouse && modelData.web_url ? root.accent : root.foreground
+                    color: titleMouse.containsMouse && safeUrl !== "" ? root.accent : root.foreground
                     font.family: root.fontFamily
                     font.bold: true
-                    font.underline: titleMouse.containsMouse && !!modelData.web_url
+                    font.underline: titleMouse.containsMouse && safeUrl !== ""
                     elide: Text.ElideRight
 
                     MouseArea {
                       id: titleMouse
                       anchors.fill: parent
-                      hoverEnabled: !!modelData.web_url
-                      enabled: !!modelData.web_url
-                      cursorShape: modelData.web_url ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      hoverEnabled: safeUrl !== ""
+                      enabled: safeUrl !== ""
+                      cursorShape: safeUrl !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
                       onClicked: {
-                        Qt.openUrlExternally(modelData.web_url)
-                        root.close()   // opening a browser over the panel leaves it stranded
+                        if (safeUrl !== "") {
+                          Qt.openUrlExternally(safeUrl)
+                          root.close()   // opening a browser over the panel leaves it stranded
+                        }
                       }
                     }
                   }
@@ -306,6 +325,7 @@ Panel {
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
                   }
                 }
               }

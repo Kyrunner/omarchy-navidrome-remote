@@ -11,6 +11,7 @@ needs its own adapter.
 import json
 import os
 import sys
+import time
 import urllib.error
 
 import kodi
@@ -20,9 +21,12 @@ CONFIG = os.environ.get("OMARCHY_NAVIDROME_CONFIG") or os.path.expanduser(
     "~/.config/omarchy-navidrome/config.json"
 )
 ACTIONS = ("playpause", "next", "previous", "stop")
+CONTROL_DEADLINE_SEC = 10.0
 
 
 def out(ok, **kw):
+    if "error" in kw and kw["error"] is not None:
+        kw["error"] = subsonic.clean_str(str(kw["error"]), 160) or "error"
     print(json.dumps({"ok": ok, **kw}))
     sys.exit(0 if ok else 1)
 
@@ -30,25 +34,58 @@ def out(ok, **kw):
 def main():
     if len(sys.argv) != 3:
         out(False, error="usage: control.py <player> <%s>" % "|".join(ACTIONS))
-    player, action = sys.argv[1], sys.argv[2]
+    player = subsonic.clean_str(sys.argv[1], subsonic.MAX_STRING_LEN)
+    action = sys.argv[2]
+    if not player:
+        out(False, error="missing player")
     if action not in ACTIONS:
         out(False, error="unknown action %r" % action)
 
+    deadline = time.monotonic() + CONTROL_DEADLINE_SEC
+
     try:
-        cfg = json.load(open(CONFIG))
-    except Exception:
+        raw_bytes = subsonic.read_safe_file(
+            CONFIG, max_bytes=subsonic.MAX_CONFIG_BYTES, follow_symlinks=True
+        )
+    except FileNotFoundError:
+        out(False, error="not configured")
+    except OSError:
         out(False, error="not configured")
 
-    ctl = next((c for c in (cfg.get("controllers") or []) if c.get("player") == player), None)
+    if raw_bytes is None:
+        out(False, error="bad config")
+    try:
+        cfg = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        out(False, error="bad config")
+    if not isinstance(cfg, dict):
+        out(False, error="bad config")
+
+    controllers = cfg.get("controllers")
+    if not isinstance(controllers, list):
+        controllers = []
+
+    ctl = next(
+        (
+            c for c in controllers
+            if isinstance(c, dict)
+            and subsonic.clean_str(c.get("player"), subsonic.MAX_STRING_LEN) == player
+        ),
+        None,
+    )
     if not ctl:
         out(False, error="no controller configured for %s" % player)
     if ctl.get("type") != "kodi":
         out(False, error="unsupported controller type %r" % ctl.get("type"))
 
     try:
-        kodi.control(ctl, action)
+        kodi.control(ctl, action, deadline=deadline)
     except subsonic.EndpointRefused as e:
         out(False, error=str(e))
+    except subsonic.TooLarge:
+        out(False, error="response too large")
+    except TimeoutError:
+        out(False, error="timed out")
     except urllib.error.HTTPError as e:
         out(False, error="auth failed" if e.code in (401, 403) else "http %d" % e.code)
     except RuntimeError as e:

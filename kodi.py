@@ -15,6 +15,7 @@ The server genuinely does not know playback ended. Only the client does.
 import base64
 import json
 import time
+import urllib.error
 import urllib.request
 
 import subsonic
@@ -28,79 +29,164 @@ MAX_REPLY_BYTES = 1024 * 1024
 
 
 _OPENER = urllib.request.build_opener(
-    subsonic._HttpsOnlyProxyHandler,
+    urllib.request.ProxyHandler({}),
     subsonic._PrivateHTTPHandler,
     subsonic._DeadlineHTTPSHandler,
     subsonic._NoRedirects,
 )
 
 
-def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
-    if timeout <= 0:
+def _compute_deadline(timeout, deadline):
+    now = time.monotonic()
+    if deadline is None:
+        if timeout is None or timeout <= 0:
+            raise TimeoutError("timed out")
+        return now + timeout
+    if timeout is not None:
+        if timeout <= 0:
+            raise TimeoutError("timed out")
+        deadline = min(deadline, now + timeout)
+    if deadline <= now:
         raise TimeoutError("timed out")
-    deadline = time.monotonic() + timeout
-    base = str(ctl.get("url") or "").rstrip("/")
-    subsonic.check_url(base, "controller url", lan_only=True)
+    return deadline
+
+
+def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
+    if not isinstance(ctl, dict):
+        raise ValueError("bad controller")
+    eff_deadline = _compute_deadline(timeout, deadline)
+    base = ctl.get("url")
+    if not isinstance(base, str):
+        raise subsonic.EndpointRefused("controller url must be https unless it is a private or loopback address")
+    base = base.rstrip("/")
+    subsonic.check_url(base, "controller url", allow_http="private")
     url = base + "/jsonrpc"
+
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
-    if params:
+    if params is not None:
         body["params"] = params
     headers = {"Content-Type": "application/json"}
-    if ctl.get("user") or ctl.get("password"):
-        cred = "%s:%s" % (ctl.get("user", ""), ctl.get("password", ""))
+    user = ctl.get("user") if isinstance(ctl.get("user"), str) else ""
+    password = ctl.get("password") if isinstance(ctl.get("password"), str) else ""
+    if user or password:
+        cred = "%s:%s" % (user, password)
         headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+
+    remaining = eff_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("timed out")
+
     req = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers=headers
+        url, data=json.dumps(body).encode("utf-8"), headers=headers
     )
-    req._deadline = deadline
-    with _OPENER.open(req, timeout=timeout) as r:
-        if r.geturl() != url:
+    req._deadline = eff_deadline
+    try:
+        with _OPENER.open(req, timeout=remaining) as r:
+            if r.geturl() != url:
+                raise subsonic.EndpointRefused("redirected")
+            try:
+                declared = int(r.headers.get("Content-Length") or 0)
+            except ValueError:
+                declared = 0
+            if declared > MAX_REPLY_BYTES:
+                raise subsonic.TooLarge(
+                    "reply of %d bytes is over the %d byte cap" % (declared, MAX_REPLY_BYTES)
+                )
+            if time.monotonic() >= eff_deadline:
+                raise TimeoutError("timed out")
+            data = r.read(MAX_REPLY_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        code = e.code
+        e.close()
+        if 300 <= code < 400:
             raise subsonic.EndpointRefused("redirected")
-        if time.monotonic() >= deadline:
-            raise TimeoutError("timed out")
-        data = r.read(MAX_REPLY_BYTES + 1)
+        raise
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            raise e.reason
+        raise
+
     if len(data) > MAX_REPLY_BYTES:
-        raise ValueError("reply is over the byte cap")
-    return json.loads(data)
+        raise subsonic.TooLarge("reply is over the %d byte cap" % MAX_REPLY_BYTES)
+
+    resp = json.loads(data)
+    if not isinstance(resp, dict):
+        raise RuntimeError("invalid kodi response")
+    if "error" in resp and resp["error"] is not None:
+        err = resp["error"]
+        if isinstance(err, dict):
+            msg = subsonic.clean_str(str(err.get("message") or "rpc error"), 120)
+        else:
+            msg = subsonic.clean_str(str(err), 120)
+        raise RuntimeError(msg or "kodi error")
+    if "result" not in resp:
+        raise RuntimeError("invalid kodi response")
+    return resp
 
 
-def active_audio_player(ctl, timeout=COMMAND_TIMEOUT):
-    players = rpc(ctl, "Player.GetActivePlayers", timeout=timeout).get("result") or []
-    return next((p for p in players if p.get("type") == "audio"), None) or (players[0] if players else None)
+def active_audio_player(ctl, timeout=COMMAND_TIMEOUT, deadline=None):
+    res = rpc(ctl, "Player.GetActivePlayers", timeout=timeout, deadline=deadline).get("result")
+    if not isinstance(res, list):
+        raise RuntimeError("invalid kodi response")
+    valid = [
+        p for p in res
+        if isinstance(p, dict)
+        and isinstance(p.get("playerid"), int)
+        and not isinstance(p.get("playerid"), bool)
+    ]
+    return next((p for p in valid if p.get("type") == "audio"), None) or (valid[0] if valid else None)
 
 
-def is_playing(ctl, timeout=LIVENESS_TIMEOUT):
+def is_playing(ctl, timeout=LIVENESS_TIMEOUT, deadline=None):
     """True / False / None.
 
     None means "could not ask" -- a Kodi that is off or unreachable. The caller
     must not treat that as False, or a network blip would make a live session
     vanish from the bar.
     """
-    if timeout <= 0:
+    if timeout is not None and timeout <= 0:
+        return None
+    if deadline is not None and deadline <= time.monotonic():
         return None
     try:
-        return active_audio_player(ctl, timeout=timeout) is not None
+        return active_audio_player(ctl, timeout=timeout, deadline=deadline) is not None
     except Exception:
         return None
 
 
-def control(ctl, action):
-    """Raises on failure. Returns nothing useful; the next poll is the truth."""
-    player = active_audio_player(ctl)
+def control(ctl, action, timeout=COMMAND_TIMEOUT, deadline=None):
+    """Send a transport command within one shared wall-clock deadline.
+
+    Raises on failure or unexpected JSON-RPC result.
+    """
+    eff_deadline = _compute_deadline(timeout, deadline)
+    player = active_audio_player(ctl, timeout=None, deadline=eff_deadline)
     if player is None:
         raise RuntimeError("nothing is playing on that client")
     pid = player["playerid"]
 
     if action == "playpause":
-        rpc(ctl, "Player.PlayPause", {"playerid": pid})
+        resp = rpc(ctl, "Player.PlayPause", {"playerid": pid}, timeout=None, deadline=eff_deadline)
+        result = resp.get("result")
+        if not (isinstance(result, dict) or result == "OK"):
+            raise RuntimeError("kodi rejected command")
     elif action == "next":
-        rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "next"})
+        resp = rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "next"}, timeout=None, deadline=eff_deadline)
+        result = resp.get("result")
+        if not (result == "OK" or isinstance(result, dict)):
+            raise RuntimeError("kodi rejected command")
     elif action == "previous":
         # Kodi's "previous" restarts the current track first, matching every other
         # music player; a second press within a couple of seconds is what steps
         # back. That is Kodi's behaviour, not something to paper over here.
-        rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "previous"})
+        resp = rpc(ctl, "Player.GoTo", {"playerid": pid, "to": "previous"}, timeout=None, deadline=eff_deadline)
+        result = resp.get("result")
+        if not (result == "OK" or isinstance(result, dict)):
+            raise RuntimeError("kodi rejected command")
     elif action == "stop":
-        rpc(ctl, "Player.Stop", {"playerid": pid})
+        resp = rpc(ctl, "Player.Stop", {"playerid": pid}, timeout=None, deadline=eff_deadline)
+        result = resp.get("result")
+        if not (result == "OK" or isinstance(result, dict)):
+            raise RuntimeError("kodi rejected command")
     else:
         raise ValueError("unknown action %r" % action)

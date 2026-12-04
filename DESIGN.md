@@ -43,13 +43,13 @@ Auth is Subsonic token auth: a fresh random salt per request and
 
 ```json
 {
-  "url": "http://192.168.1.10:4533",
+  "url": "https://navidrome.lan:4533",
   "public_url": "https://navidrome.example.com",
   "user": "...",
   "password": "...",
   "controllers": [
     { "player": "KodiNavidrome", "type": "kodi",
-      "url": "http://192.168.1.20:8080", "user": "...", "password": "..." }
+      "url": "http://192.168.50.20:8080", "user": "...", "password": "..." }
   ]
 }
 ```
@@ -59,9 +59,13 @@ edge running Traefik + geoblock + CrowdSec + rate limiting, that is a steady
 drum on your own defences, and the reward for tripping them is your own IP
 getting banned. The LAN path is therefore the default, not merely the fast one.
 
-`public_url` must be HTTPS, and `url` may be plain HTTP only for a private or
-loopback host: every request carries the user name, salt and token in its query
-string, so they are never sent in clear outside the LAN.
+Both `public_url` and non-loopback `url` must use verified HTTPS, and plain
+HTTP for `url` is limited strictly to loopback (`127.0.0.0/8`, `::1`): every
+request carries the user name, salt and token in its query string, so an
+unattended LAN re-probe on an overlapping RFC 1918 network can never leak
+Subsonic credentials. Plain HTTP for Kodi controllers is limited to loopback,
+RFC 1918, and IPv6 ULA, and plain-HTTP controllers are never probed while on
+the `public` endpoint.
 
 `public_url` exists so the widget keeps working away from home, where it backs
 off to a 20s poll — still responsive enough to track song changes, far below any
@@ -101,14 +105,20 @@ that matters.
 
 ## Cover art
 
-Fetched by the backend, not by QML. `poll.py` downloads each `coverArt` id once
-into `~/.local/state/omarchy-navidrome/covers/` and hands QML a plain file path.
+Fetched asynchronously by the backend, never on the poll hot path and never by
+QML. `poll.py` checks only the local cache (`~/.local/state/omarchy-navidrome/covers/`)
+and emits `cover` (a `file:///...` URI if already cached) alongside `cover_id`.
+When a session has no cached cover yet, `NavidromeService.qml` spawns
+`backend.sh cover <coverId>` (`cover.py`) on a dedicated background `Process`
+with a 15s watchdog and a 5-minute negative-cache cooldown.
 
-This keeps Subsonic credentials out of QML entirely — the alternative is
-embedding an auth token in an `Image.source` URL — and means the art is not
-re-fetched on every poll. One cover is read up to 2 MiB and must look like an
-image, or it is dropped unwritten; the cache is capped at 100 files and 32 MiB,
-evicted oldest-first.
+This keeps Subsonic credentials out of QML entirely and keeps polls fast. Each
+downloaded cover is capped at 2 MiB, structurally validated (PNG, JPEG, WebP,
+or GIF; ≤ 2048 px per dimension and ≤ 4,194,304 pixels; non-animated; exact
+EOF; PNG CRCs and bounded IDAT decompression), stripped of all metadata and
+ancillary chunks, and saved atomically under a SHA-256 `<hash>.<ext>` name
+(0o600 files inside a 0o700 symlink-safe directory). Cached files are
+re-validated on read, and the cache is pruned oldest-first at 100 files / 32 MiB.
 
 ## Bar states
 

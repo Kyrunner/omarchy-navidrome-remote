@@ -134,4 +134,15 @@ const fastElapsed = fastSim.now - fastFrom
 assert.ok(fastElapsed >= 45000 && fastElapsed <= 45000 + 12000,
           "fast cadence drifted off real time: " + fastElapsed)
 
+// A poll terminated by the 18s watchdog must still be credited as real elapsed
+// time rather than mistaken for a forward clock jump.
+const wdSim = sim(cfg)
+wdSim.fail(18000)
+const wdFrom = wdSim.now
+wdSim.fail(18000)
+assert.equal(wdSim.state.failingMs, 5000 + 18000)
+wdSim.fail(18000)
+assert.equal(wdSim.state.faulted, true)
+assert.equal(wdSim.now - wdFrom, 46000)
+
 console.log("Readiness: all assertions passed")
