@@ -61,7 +61,10 @@ action can never hit a different device from the one shown.
 
 Only `"type": "kodi"` is implemented. Kodi needs *Settings → Services → Control →
 Allow remote control via HTTP* turned on, and the username/password you set
-there go in `user`/`password`.
+there go in `user`/`password`. Liveness checks and transport controls only
+target an active Kodi `audio` player, so non-audio playback (such as video or
+pictures) never confirms a stale music session and is never interrupted by
+music controls.
 
 ### Clients that only report at track start
 

@@ -196,8 +196,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 0:
-            self.rfile.read(length)
+        self.post_body = self.rfile.read(length) if length > 0 else b""
         self._serve()
 
     def log_message(self, *a):
@@ -1863,6 +1862,211 @@ class FailoverStateAndDataCaps(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 th.join(timeout=2)
+
+    def test_kodi_ignores_non_audio_players_for_liveness_and_control(self):
+        # 1. Direct unit checks: active_audio_player(), is_playing(), and control()
+        #    must NEVER fall back to video, picture, untyped, or invalid players.
+        ctl = {"url": BASE, "user": "u", "password": "p"}
+        non_audio_cases = (
+            [{"playerid": 1, "type": "video"}],
+            [{"playerid": 2, "type": "picture"}],
+            [{"playerid": 1, "type": "video"}, {"playerid": 2, "type": "picture"}],
+            [{"playerid": 0}],
+            [{"playerid": 0, "type": ""}],
+            [{"playerid": 0, "type": "Audio"}],
+            [{"playerid": -1, "type": "audio"}],
+            [{"playerid": True, "type": "audio"}],
+            [],
+        )
+        for players in non_audio_cases:
+            rpc_calls = []
+
+            def make_handler(res_players):
+                def _h(req):
+                    body = json.loads(req.post_body or b"{}")
+                    rpc_calls.append(body)
+                    return (
+                        200,
+                        {},
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "result": res_players}).encode(),
+                    )
+                return _h
+
+            Handler.routes["/jsonrpc"] = make_handler(players)
+            self.assertIsNone(kodi.active_audio_player(ctl, timeout=2), msg=repr(players))
+            self.assertFalse(kodi.is_playing(ctl, timeout=2), msg=repr(players))
+            rpc_calls.clear()
+            for action in ("playpause", "next", "previous", "stop"):
+                with self.assertRaises(RuntimeError, msg=(players, action)) as cm:
+                    kodi.control(ctl, action, timeout=2)
+                self.assertIn("no audio", str(cm.exception))
+            self.assertEqual(
+                [c.get("method") for c in rpc_calls],
+                ["Player.GetActivePlayers"] * 4,
+                msg="non-audio players must never receive transport RPCs",
+            )
+
+        # 2. Mixed active players: must select ONLY the audio player, never the video/picture one.
+        mixed_calls = []
+
+        def mixed_handler(req):
+            body = json.loads(req.post_body or b"{}")
+            mixed_calls.append(body)
+            if body.get("method") == "Player.GetActivePlayers":
+                return (
+                    200,
+                    {},
+                    json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": [
+                            {"playerid": 1, "type": "video"},
+                            {"playerid": 2, "type": "picture"},
+                            {"playerid": 0, "type": "audio"},
+                        ],
+                    }).encode(),
+                )
+            return (200, {}, b'{"jsonrpc":"2.0","id":1,"result":"OK"}')
+
+        Handler.routes["/jsonrpc"] = mixed_handler
+        self.assertEqual(kodi.active_audio_player(ctl, timeout=2), {"playerid": 0, "type": "audio"})
+        self.assertTrue(kodi.is_playing(ctl, timeout=2))
+        mixed_calls.clear()
+        kodi.control(ctl, "stop", timeout=2)
+        self.assertEqual([c.get("method") for c in mixed_calls], ["Player.GetActivePlayers", "Player.Stop"])
+        self.assertEqual(mixed_calls[1].get("params"), {"playerid": 0})
+
+        # 3. End-to-end via backend.sh (poll.py + control.py) against a live mock Kodi server:
+        #    - When only video is active, poll.py drops the stale music row instead of confirming
+        #      it, and control.py refuses all transport commands without touching the video player.
+        #    - When picture + audio are both active, poll.py confirms the music row and control.py
+        #      targets the audio playerid only.
+        active_players = [{"playerid": 1, "type": "video"}]
+        kodi_calls = []
+
+        class _VideoKodiHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) if length else b"{}")
+                kodi_calls.append(body)
+                if body.get("method") == "Player.GetActivePlayers":
+                    payload = json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": active_players,
+                    }).encode()
+                else:
+                    payload = b'{"jsonrpc":"2.0","id":1,"result":"OK"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _VideoKodiHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        kodi_url = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            Handler.hits.clear()
+            Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+            Handler.routes["/rest/getSong"] = (
+                200, {}, b'{"subsonic-response":{"status":"ok","song":{"id":"stale-1"}}}'
+            )
+            Handler.routes["/rest/getNowPlaying"] = (
+                200,
+                {},
+                json.dumps({
+                    "subsonic-response": {
+                        "status": "ok",
+                        "nowPlaying": {
+                            "entry": [
+                                {
+                                    "id": "stale-1",
+                                    "playerName": "KodiLivingRoom",
+                                    "title": "Test Track",
+                                    "artist": "Test Artist",
+                                    "album": "Test Album",
+                                    "duration": 200,
+                                    "positionMs": 45000,
+                                    "state": "playing",
+                                }
+                            ]
+                        },
+                    }
+                }).encode(),
+            )
+
+            if os.path.exists(subsonic.ENDPOINT_FILE):
+                os.unlink(subsonic.ENDPOINT_FILE)
+            write_config(
+                url=BASE,
+                controllers=[
+                    {"player": "KodiLivingRoom", "type": "kodi", "url": kodi_url, "user": "k", "password": "secret"},
+                ],
+            )
+
+            # Video-only active: poll.py must drop the stale music row (not confirm it).
+            p_poll = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh")],
+                env=os.environ.copy(), capture_output=True, text=True, check=True,
+            )
+            d_poll = json.loads(p_poll.stdout)
+            self.assertTrue(d_poll["ok"])
+            self.assertEqual(d_poll["sessions"], [])
+            self.assertEqual([c.get("method") for c in kodi_calls], ["Player.GetActivePlayers"])
+
+            # Video-only active: control.py must fail closed and never send transport RPCs.
+            kodi_calls.clear()
+            for action in ("playpause", "next", "previous", "stop"):
+                p_ctl = subprocess.run(
+                    ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiLivingRoom", action],
+                    env=os.environ.copy(), capture_output=True, text=True,
+                )
+                self.assertNotEqual(p_ctl.returncode, 0, msg=action)
+                d_ctl = json.loads(p_ctl.stdout)
+                self.assertFalse(d_ctl["ok"])
+                self.assertIn("no audio", d_ctl["error"])
+            self.assertEqual(
+                [c.get("method") for c in kodi_calls],
+                ["Player.GetActivePlayers"] * 4,
+            )
+
+            # Picture + audio active: poll.py confirms the session and control.py targets audio playerid 0.
+            active_players[:] = [
+                {"playerid": 2, "type": "picture"},
+                {"playerid": 0, "type": "audio"},
+            ]
+            kodi_calls.clear()
+            p_poll2 = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh")],
+                env=os.environ.copy(), capture_output=True, text=True, check=True,
+            )
+            d_poll2 = json.loads(p_poll2.stdout)
+            self.assertTrue(d_poll2["ok"])
+            self.assertEqual(len(d_poll2["sessions"]), 1)
+            self.assertTrue(d_poll2["sessions"][0]["confirmed"])
+            self.assertTrue(d_poll2["sessions"][0]["controllable"])
+
+            kodi_calls.clear()
+            p_ctl2 = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiLivingRoom", "playpause"],
+                env=os.environ.copy(), capture_output=True, text=True, check=True,
+            )
+            d_ctl2 = json.loads(p_ctl2.stdout)
+            self.assertTrue(d_ctl2["ok"])
+            self.assertEqual(
+                [c.get("method") for c in kodi_calls],
+                ["Player.GetActivePlayers", "Player.PlayPause"],
+            )
+            self.assertEqual(kodi_calls[1].get("params"), {"playerid": 0})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
 
 
 if __name__ == "__main__":

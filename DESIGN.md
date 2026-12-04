@@ -191,8 +191,8 @@ the client:
 
 | Client answer | Session |
 |---------------|---------|
-| `Player.GetActivePlayers` non-empty | live, shown |
-| empty | dropped — it really has stopped |
+| `Player.GetActivePlayers` includes an `audio` player | live, shown |
+| no active `audio` player (empty, or only video/picture) | dropped — music playback has stopped |
 | unreachable (Kodi off, network blip) | *unknown*, see below |
 
 Unreachable must not be read as "stopped", or a momentary blip would make a live
@@ -320,8 +320,9 @@ than one that briefly reads stale.
 `stop`. Before touching a plain-HTTP or private-IP controller, `control.py`
 enforces the same public-endpoint guard as `poll.py` and confirms live LAN
 endpoint reachability via `ping` (while `Panel.qml` also disables transport
-controls when the last poll is stale). For a Kodi controller that resolves to
-`Player.GetActivePlayers` for the player id, then the matching JSON-RPC call.
+controls when the last poll is stale). For a Kodi controller that queries
+`Player.GetActivePlayers` for an active `type: "audio"` player id (never falling
+back to video or picture players), then sends the matching JSON-RPC call.
 
 The row shows the action in flight and surfaces failures inline rather than
 optimistically redrawing — the poll is what confirms the new state.

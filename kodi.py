@@ -150,16 +150,25 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
 
 
 def active_audio_player(ctl, timeout=COMMAND_TIMEOUT, deadline=None):
+    """Return the active Kodi audio player, or None when no audio player is active.
+
+    Non-audio players (such as video or picture) are ignored so stale music
+    sessions are never confirmed by unrelated playback and transport controls
+    never affect a Kodi video or slideshow.
+    """
     res = rpc(ctl, "Player.GetActivePlayers", timeout=timeout, deadline=deadline).get("result")
     if not isinstance(res, list):
         raise RuntimeError("invalid kodi response")
-    valid = [
-        p for p in res
-        if isinstance(p, dict)
-        and isinstance(p.get("playerid"), int)
-        and not isinstance(p.get("playerid"), bool)
-    ]
-    return next((p for p in valid if p.get("type") == "audio"), None) or (valid[0] if valid else None)
+    for p in res:
+        if (
+            isinstance(p, dict)
+            and isinstance(p.get("playerid"), int)
+            and not isinstance(p.get("playerid"), bool)
+            and p.get("playerid") >= 0
+            and p.get("type") == "audio"
+        ):
+            return p
+    return None
 
 
 def is_playing(ctl, timeout=LIVENESS_TIMEOUT, deadline=None):
@@ -187,7 +196,7 @@ def control(ctl, action, timeout=COMMAND_TIMEOUT, deadline=None):
     eff_deadline = _compute_deadline(timeout, deadline)
     player = active_audio_player(ctl, timeout=None, deadline=eff_deadline)
     if player is None:
-        raise RuntimeError("nothing is playing on that client")
+        raise RuntimeError("no audio is playing on that client")
     pid = player["playerid"]
 
     if action == "playpause":
