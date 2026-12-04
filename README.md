@@ -28,7 +28,7 @@ Create `~/.config/omarchy-navidrome/config.json`:
     {
       "player": "KodiNavidrome",
       "type": "kodi",
-      "url": "http://192.168.50.20:8080",
+      "url": "https://kodi.lan:8443",
       "user": "kodi-web-user",
       "password": "kodi-web-password"
     }
@@ -43,7 +43,7 @@ Create `~/.config/omarchy-navidrome/config.json`:
 | `url` | Primary/LAN address, polled all day. Must be `https://` for any non-loopback destination; plain `http://` is accepted here **only** for loopback (`127.0.0.0/8`, `::1`, enforced on the socket before credentials are sent). |
 | `public_url` | Optional. Used only when `url` is unreachable, so the widget keeps working away from home. **Must be `https://`** — plain HTTP is always refused. |
 | `user` / `password` | Navidrome login. Sent as Subsonic token auth (`md5(password + salt)`, fresh CSPRNG salt per request via `secrets`), never as the password itself. |
-| `controllers` | Optional. One entry per client you want to control. Plain `http://` is restricted to loopback or RFC 1918 / IPv6 ULA addresses (never link-local or CGNAT). Plain-HTTP and private-IP controllers are never probed or commanded while on the `public` endpoint, and `control.py` verifies live LAN reachability before sending credentials. |
+| `controllers` | Optional. One entry per client you want to control. Kodi controllers with `user`/`password` credentials require verified `https://` for any non-loopback address (plain `http://` is permitted only for loopback). Unauthenticated Kodi controllers permit plain `http://` only on loopback, RFC 1918, or IPv6 ULA (never link-local or CGNAT). Plain-HTTP and private-IP controllers are never probed or commanded while on the `public` endpoint, and `control.py` verifies live LAN reachability before sending credentials. |
 
 ### Controllers
 
@@ -114,17 +114,20 @@ one good poll clears it.
   query string. Over plain HTTP those can be read in transit and guessed
   offline, so `public_url` and every non-loopback `url` must use verified
   `https://`. Plain `http://` for Subsonic `url` is restricted strictly to
-  loopback (`127.0.0.0/8`, `::1`); plain `http://` for a Kodi LAN controller is
-  restricted to loopback, RFC 1918, or IPv6 ULA (never link-local or CGNAT).
-  Plain-HTTP and private-IP Kodi controllers are neither probed (`poll.py`) nor
-  commanded (`control.py`) while on the `public` endpoint, and `control.py`
-  verifies the active LAN Subsonic endpoint before sending Kodi Basic
-  credentials (so a stale UI row after a network change cannot leak credentials
-  to a reused private address). DNS is resolved once under a wall-clock deadline,
-  every resolved
-  address and the connected peer must satisfy the boundary before any data is
-  sent, ambient HTTP/HTTPS proxies are disabled and refused, and redirects are
-  followed only on the exact same origin (scheme, host, and port).
+  loopback (`127.0.0.0/8`, `::1`). Kodi controllers configured with `user` or
+  `password` credentials likewise require verified `https://` for any
+  non-loopback address (plain `http://` is restricted strictly to loopback so
+  HTTP Basic credentials are never sent over cleartext LAN links); unauthenticated
+  Kodi controllers restrict plain `http://` to loopback, RFC 1918, or IPv6 ULA
+  (never link-local or CGNAT). Plain-HTTP and private-IP Kodi controllers are
+  neither probed (`poll.py`) nor commanded (`control.py`) while on the `public`
+  endpoint, and `control.py` verifies the active LAN Subsonic endpoint before
+  issuing controller requests (so a stale UI row after a network change cannot
+  reach a reused private address). DNS is resolved once under a wall-clock
+  deadline, every resolved address and the connected peer must satisfy the
+  boundary before any data is sent, ambient HTTP/HTTPS proxies are disabled
+  and refused, and redirects are followed only on the exact same origin
+  (scheme, host, and port).
 - **Bounded reads, deadlines, and watchdogs.** API answers and Kodi JSON-RPC
   replies are capped at 1 MiB, cover art at 2 MiB, and sessions at 20 (with
   control characters stripped and strings capped at 200 chars). Intermediate
@@ -226,7 +229,7 @@ the endpoint fallback works, and how "no remote API" is told apart from
 ## Icon
 
 `navidrome.svg` is from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons)
-(Apache 2.0).
+(Apache-2.0 — see `LICENSE-APACHE-2.0`). Plugin code is MIT — see `LICENSE`.
 
 ## Preview image
 

@@ -49,7 +49,7 @@ Auth is Subsonic token auth: a fresh random salt per request and
   "password": "...",
   "controllers": [
     { "player": "KodiNavidrome", "type": "kodi",
-      "url": "http://192.168.50.20:8080", "user": "...", "password": "..." }
+      "url": "https://kodi.lan:8443", "user": "...", "password": "..." }
   ]
 }
 ```
@@ -63,12 +63,14 @@ Both `public_url` and non-loopback `url` must use verified HTTPS, and plain
 HTTP for `url` is limited strictly to loopback (`127.0.0.0/8`, `::1`): every
 request carries the user name, salt and token in its query string, so an
 unattended LAN re-probe on an overlapping RFC 1918 network can never leak
-Subsonic credentials. Plain HTTP for Kodi controllers is limited to loopback,
-RFC 1918, and IPv6 ULA. Plain-HTTP and private-IP controllers are neither
-probed (`poll.py`) nor commanded (`control.py`) while on the `public` endpoint,
-and `control.py` verifies live LAN endpoint reachability before sending Kodi
-Basic credentials so a stale row after a network change cannot reach a reused
-private address.
+Subsonic credentials. Kodi controllers configured with `user` or `password`
+Basic credentials also require verified HTTPS for any non-loopback address
+(plain HTTP is restricted strictly to loopback); unauthenticated Kodi
+controllers permit plain HTTP only on loopback, RFC 1918, and IPv6 ULA.
+Plain-HTTP and private-IP controllers are neither probed (`poll.py`) nor
+commanded (`control.py`) while on the `public` endpoint, and `control.py`
+verifies live LAN endpoint reachability before issuing controller requests so
+a stale row after a network change cannot reach a reused private address.
 
 `public_url` exists so the widget keeps working away from home, where it backs
 off to a 20s poll — still responsive enough to track song changes, far below any

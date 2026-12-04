@@ -1577,6 +1577,93 @@ class FailoverStateAndDataCaps(unittest.TestCase):
         self.assertNotEqual(p2.returncode, 0)
         self.assertEqual(json.loads(p2.stdout)["error"], "song missing")
 
+    def test_credentialed_kodi_requires_https_for_non_loopback(self):
+        Handler.hits.clear()
+        Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+        Handler.routes["/rest/getNowPlaying"] = (
+            200, {},
+            json.dumps({
+                "subsonic-response": {
+                    "status": "ok",
+                    "nowPlaying": {
+                        "entry": [{
+                            "id": "song-cred-1",
+                            "playerName": "KodiBox",
+                            "title": "Test Track",
+                            "artist": "Test Artist",
+                            "album": "Test Album",
+                            "duration": 180,
+                            "positionMs": 5000,
+                            "state": "playing",
+                        }]
+                    },
+                }
+            }).encode(),
+        )
+        Handler.routes["/jsonrpc"] = (200, {}, b'{"jsonrpc":"2.0","id":1,"result":"OK"}')
+
+        # 1. Literal RFC 1918 plain-HTTP with credentials must raise EndpointRefused in kodi.rpc,
+        # fail closed in control.py (0 /jsonrpc hits), and emit control_error in poll.py without probing.
+        for bad_lan in ("http://192.168.50.20:8080", "http://10.0.0.5:8080", "http://[fd00::1]:8080"):
+            ctl = {"player": "KodiBox", "type": "kodi", "url": bad_lan, "user": "k", "password": "secret"}
+            with self.assertRaises(subsonic.EndpointRefused, msg=bad_lan):
+                kodi.rpc(ctl, "Player.GetActivePlayers", timeout=2)
+
+            if os.path.exists(subsonic.ENDPOINT_FILE):
+                os.unlink(subsonic.ENDPOINT_FILE)
+            write_config(url=BASE, controllers=[ctl])
+
+            p_ctl = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiBox", "playpause"],
+                env=os.environ.copy(), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_ctl.returncode, 0, msg=bad_lan)
+            d_ctl = json.loads(p_ctl.stdout)
+            self.assertFalse(d_ctl["ok"])
+            self.assertIn("loopback", d_ctl["error"])
+
+            p_poll = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh")],
+                env=os.environ.copy(), capture_output=True, text=True, check=True,
+            )
+            d_poll = json.loads(p_poll.stdout)
+            self.assertTrue(d_poll["ok"])
+            self.assertFalse(d_poll["sessions"][0]["controllable"])
+            self.assertIn("loopback", d_poll["sessions"][0]["control_error"])
+
+        self.assertEqual(Handler.hits.get("/jsonrpc", 0), 0)
+
+        # 2. Hostname resolving to RFC 1918 via DNS must be refused before socket connect/auth when credentialed.
+        orig_gai = socket.getaddrinfo
+        try:
+            socket.getaddrinfo = lambda h, p, *a, **kw: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.20", 8080))
+            ]
+            with self.assertRaises(subsonic.EndpointRefused):
+                kodi.rpc(
+                    {"url": "http://kodi.local:8080", "user": "k", "password": "secret"},
+                    "Player.GetActivePlayers",
+                    timeout=2,
+                )
+        finally:
+            socket.getaddrinfo = orig_gai
+
+        # 3. Verify positive cases under their respective policies:
+        #    - credentialed loopback HTTP (BASE) -> "loopback" allowed
+        #    - credentialed HTTPS -> allowed
+        #    - unauthenticated RFC 1918 HTTP -> "private" allowed
+        cred_loopback = {"url": BASE, "user": "k", "password": "secret"}
+        self.assertEqual(kodi.http_policy(cred_loopback), "loopback")
+        subsonic.check_url(cred_loopback["url"], "controller url", allow_http=kodi.http_policy(cred_loopback))
+
+        cred_https = {"url": "https://192.168.50.20:8443", "user": "k", "password": "secret"}
+        self.assertEqual(kodi.http_policy(cred_https), "loopback")
+        subsonic.check_url(cred_https["url"], "controller url", allow_http=kodi.http_policy(cred_https))
+
+        anon_lan = {"url": "http://192.168.50.20:8080", "user": "", "password": ""}
+        self.assertEqual(kodi.http_policy(anon_lan), "private")
+        subsonic.check_url(anon_lan["url"], "controller url", allow_http=kodi.http_policy(anon_lan))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

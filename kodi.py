@@ -28,12 +28,35 @@ COMMAND_TIMEOUT = 8.0
 MAX_REPLY_BYTES = 1024 * 1024
 
 
-_OPENER = urllib.request.build_opener(
+_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    subsonic._LoopbackHTTPHandler,
+    subsonic._DeadlineHTTPSHandler,
+    subsonic._NoRedirects,
+)
+
+_PRIVATE_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}),
     subsonic._PrivateHTTPHandler,
     subsonic._DeadlineHTTPSHandler,
     subsonic._NoRedirects,
 )
+
+
+def has_credentials(ctl):
+    """True when the controller config supplies a non-empty user or password."""
+    if not isinstance(ctl, dict):
+        return False
+    user = ctl.get("user")
+    password = ctl.get("password")
+    return (isinstance(user, str) and bool(user)) or (
+        isinstance(password, str) and bool(password)
+    )
+
+
+def http_policy(ctl):
+    """Require loopback-only for credentialed HTTP; private LAN only when unauthenticated."""
+    return "loopback" if has_credentials(ctl) else "private"
 
 
 def _compute_deadline(timeout, deadline):
@@ -55,11 +78,13 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
     if not isinstance(ctl, dict):
         raise ValueError("bad controller")
     eff_deadline = _compute_deadline(timeout, deadline)
+    policy = http_policy(ctl)
     base = ctl.get("url")
     if not isinstance(base, str):
-        raise subsonic.EndpointRefused("controller url must be https unless it is a private or loopback address")
+        raise subsonic.EndpointRefused(subsonic._http_policy_msg("controller url", policy))
     base = base.rstrip("/")
-    subsonic.check_url(base, "controller url", allow_http="private")
+    subsonic.check_url(base, "controller url", allow_http=policy)
+    opener = _LOOPBACK_OPENER if policy == "loopback" else _PRIVATE_OPENER
     url = base + "/jsonrpc"
 
     body = {"jsonrpc": "2.0", "id": 1, "method": method}
@@ -81,7 +106,7 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT, deadline=None):
     )
     req._deadline = eff_deadline
     try:
-        with _OPENER.open(req, timeout=remaining) as r:
+        with opener.open(req, timeout=remaining) as r:
             if r.geturl() != url:
                 raise subsonic.EndpointRefused("redirected")
             try:

@@ -64,7 +64,7 @@ def main():
         out(False, error="unsupported controller type %r" % ctl.get("type"))
 
     try:
-        subsonic.check_url(ctl.get("url"), "controller url", allow_http="private")
+        subsonic.check_url(ctl.get("url"), "controller url", allow_http=kodi.http_policy(ctl))
     except subsonic.EndpointRefused as e:
         out(False, error=str(e))
 

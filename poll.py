@@ -163,6 +163,11 @@ def main():
             # Never probe ANY plain-HTTP Kodi controller (IP or hostname) or
             # private-IP controller while on the public endpoint.
             control_error = "%s is LAN-only — not reachable from here" % player
+        elif ctl.get("type") == "kodi":
+            try:
+                subsonic.check_url(ctl.get("url"), "controller url", allow_http=kodi.http_policy(ctl))
+            except subsonic.EndpointRefused as exc:
+                control_error = str(exc)
 
         raw_artist = e.get("artist") or e.get("displayArtist") or ""
         if isinstance(raw_artist, list):
