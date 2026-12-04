@@ -127,15 +127,7 @@ def main():
     raw_entries = now_playing.get("entry") if isinstance(now_playing, dict) else []
     entries = raw_entries if isinstance(raw_entries, list) else []
 
-    raw_controllers = cfg.get("controllers")
-    controllers = {}
-    if isinstance(raw_controllers, list):
-        for c in raw_controllers:
-            if not isinstance(c, dict):
-                continue
-            pname = subsonic.clean_str(c.get("player"), subsonic.MAX_STRING_LEN)
-            if pname:
-                controllers[pname] = c
+    controllers, duplicate_controllers = subsonic.controller_map(cfg)
 
     web = subsonic.link_base(cfg)
     cache = subsonic.trim_starred_cache(
@@ -150,20 +142,28 @@ def main():
         if not isinstance(e, dict):
             continue
 
-        player = subsonic.clean_str(e.get("playerName"), subsonic.MAX_STRING_LEN) or "unknown"
-        ctl = controllers.get(player)
+        raw_player = subsonic.clean_str(e.get("playerName"), subsonic.MAX_STRING_LEN)
+        player = raw_player or "unknown"
+        duplicate = raw_player in duplicate_controllers
+        ctl = None if (not raw_player or duplicate) else controllers.get(raw_player)
 
         control_error = None
-        if not ctl:
+        if duplicate:
+            control_error = (
+                "Multiple controllers configured for %s — player names must be unique" % player
+            )
+        elif not ctl:
             control_error = (
                 "No remote control for %s — its state comes from the "
                 "client's last report, so a pause may still show as playing" % player
             )
+        elif ctl.get("type") != "kodi":
+            control_error = "Unsupported controller type %r for %s" % (ctl.get("type"), player)
         elif which == "public" and subsonic.is_lan_only_controller(ctl):
             # Never probe ANY plain-HTTP Kodi controller (IP or hostname) or
             # private-IP controller while on the public endpoint.
             control_error = "%s is LAN-only — not reachable from here" % player
-        elif ctl.get("type") == "kodi":
+        else:
             try:
                 subsonic.check_url(ctl.get("url"), "controller url", allow_http=kodi.http_policy(ctl))
             except subsonic.EndpointRefused as exc:

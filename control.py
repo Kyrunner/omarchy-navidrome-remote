@@ -46,18 +46,9 @@ def main():
     except ValueError as e:
         out(False, error=str(e) or "bad config")
 
-    controllers = cfg.get("controllers")
-    if not isinstance(controllers, list):
-        controllers = []
-
-    ctl = next(
-        (
-            c for c in controllers
-            if isinstance(c, dict)
-            and subsonic.clean_str(c.get("player"), subsonic.MAX_STRING_LEN) == player
-        ),
-        None,
-    )
+    ctl, ctl_err = subsonic.find_controller(cfg, player)
+    if ctl_err:
+        out(False, error=ctl_err)
     if not ctl:
         out(False, error="no controller configured for %s" % player)
     if ctl.get("type") != "kodi":

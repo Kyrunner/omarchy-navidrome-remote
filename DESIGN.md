@@ -99,14 +99,20 @@ problems and get different messages:
 
 | Situation | Buttons | Message |
 |-----------|---------|---------|
-| Player matches a controller, LAN endpoint in use | enabled | — |
+| Player matches a unique controller, LAN endpoint in use | enabled | — |
 | Player has no controller (phone, tablet) | disabled | "No remote control for `<player>`" |
 | Player has a controller but we are on the public endpoint | disabled | "Kodi is LAN-only — not reachable from here" |
+| Multiple controllers share the normalized `player` name | disabled | "Multiple controllers configured for `<player>` — player names must be unique" |
 
 The third row is inferred rather than probed: if the poll itself had to fall
 back to the public endpoint, a controller on a private address is unreachable by
 definition. That costs no extra request and cannot be wrong in the direction
 that matters.
+
+Both `poll.py` and `control.py` resolve controllers through the same
+`subsonic.controller_map()` / `subsonic.find_controller()` helper and fail
+closed on duplicate normalized player names, so a playback command can never
+act on a different device from the one shown.
 
 ## Cover art
 

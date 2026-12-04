@@ -54,6 +54,11 @@ straight off the API:
 ./backend.sh | python3 -m json.tool | grep player
 ```
 
+Each entry's normalized `player` name must be unique. If multiple controllers
+normalize to the same `player` name, both `poll.py` and `control.py` fail
+closed for that player (refusing to probe or send commands) so a transport
+action can never hit a different device from the one shown.
+
 Only `"type": "kodi"` is implemented. Kodi needs *Settings → Services → Control →
 Allow remote control via HTTP* turned on, and the username/password you set
 there go in `user`/`password`.

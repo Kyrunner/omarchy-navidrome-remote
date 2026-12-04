@@ -1664,6 +1664,206 @@ class FailoverStateAndDataCaps(unittest.TestCase):
         self.assertEqual(kodi.http_policy(anon_lan), "private")
         subsonic.check_url(anon_lan["url"], "controller url", allow_http=kodi.http_policy(anon_lan))
 
+    def test_duplicate_controller_names_fail_closed_consistently(self):
+        # 1. Shared controller_map / find_controller rejects exact, whitespace/control-char,
+        #    3x, and 200-char truncation collisions while preserving unique controllers.
+        long_prefix = "K" * subsonic.MAX_STRING_LEN
+        cfg = {
+            "controllers": [
+                "not-a-dict",
+                {"player": "   \x00\n", "type": "kodi", "url": BASE},
+                {"player": "KodiUnique", "type": "kodi", "url": "https://kodi-u.example.com:8443"},
+                {"player": "KodiDup", "type": "kodi", "url": "https://kodi-1.example.com:8443"},
+                {"player": " KodiDup\n", "type": "kodi", "url": "https://kodi-2.example.com:8443"},
+                {"player": "KodiDup\t", "type": "kodi", "url": "https://kodi-3.example.com:8443"},
+                {"player": long_prefix + "-a", "type": "kodi", "url": "https://kodi-la.example.com:8443"},
+                {"player": long_prefix + "-b", "type": "kodi", "url": "https://kodi-lb.example.com:8443"},
+            ]
+        }
+        cmap, dups = subsonic.controller_map(cfg)
+        self.assertEqual(set(cmap.keys()), {"KodiUnique"})
+        self.assertEqual(dups, {"KodiDup", long_prefix})
+
+        ctl_u, err_u = subsonic.find_controller(cfg, " KodiUnique ")
+        self.assertIsNone(err_u)
+        self.assertEqual(ctl_u["url"], "https://kodi-u.example.com:8443")
+
+        ctl_d, err_d = subsonic.find_controller(cfg, "KodiDup")
+        self.assertIsNone(ctl_d)
+        self.assertIn("multiple controllers", err_d)
+
+        ctl_l, err_l = subsonic.find_controller(cfg, long_prefix + "-z")
+        self.assertIsNone(ctl_l)
+        self.assertIn("multiple controllers", err_l)
+
+        # 2. End-to-end: two live mock Kodi servers configured under the same normalized
+        #    player name must NEVER be probed by poll.py or commanded by control.py, while
+        #    a uniquely named Kodi controller in the same config works in both.
+        kodi_hits = {"a": 0, "b": 0, "u": 0}
+
+        def make_kodi_server(tag):
+            class _KodiHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw_body = self.rfile.read(length) if length else b"{}"
+                    kodi_hits[tag] += 1
+                    try:
+                        method = json.loads(raw_body).get("method")
+                    except Exception:
+                        method = ""
+                    if method == "Player.GetActivePlayers":
+                        payload = b'{"jsonrpc":"2.0","id":1,"result":[{"playerid":0,"type":"audio"}]}'
+                    else:
+                        payload = b'{"jsonrpc":"2.0","id":1,"result":"OK"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KodiHandler)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            return srv, th, "http://127.0.0.1:%d" % srv.server_address[1]
+
+        srv_a, th_a, url_a = make_kodi_server("a")
+        srv_b, th_b, url_b = make_kodi_server("b")
+        srv_u, th_u, url_u = make_kodi_server("u")
+        try:
+            Handler.hits.clear()
+            Handler.routes["/rest/ping"] = (200, {}, b'{"subsonic-response":{"status":"ok"}}')
+            Handler.routes["/rest/getSong"] = (
+                200, {}, b'{"subsonic-response":{"status":"ok","song":{"id":"s1"}}}'
+            )
+            Handler.routes["/rest/getNowPlaying"] = (
+                200, {},
+                json.dumps({
+                    "subsonic-response": {
+                        "status": "ok",
+                        "nowPlaying": {
+                            "entry": [
+                                {
+                                    "id": "dup-song",
+                                    "playerName": "KodiDup",
+                                    "title": "Dup Track",
+                                    "artist": "Test Artist",
+                                    "album": "Test Album",
+                                    "duration": 200,
+                                    "positionMs": 10000,
+                                    "state": "playing",
+                                },
+                                {
+                                    "id": "uniq-song",
+                                    "playerName": "KodiUnique",
+                                    "title": "Unique Track",
+                                    "artist": "Test Artist",
+                                    "album": "Test Album",
+                                    "duration": 200,
+                                    "positionMs": 5000,
+                                    "state": "playing",
+                                },
+                                {
+                                    "id": "other-song",
+                                    "playerName": "UnsupportedPlayer",
+                                    "title": "Other Track",
+                                    "artist": "Test Artist",
+                                    "album": "Test Album",
+                                    "duration": 200,
+                                    "positionMs": 3000,
+                                    "state": "playing",
+                                },
+                                {
+                                    "id": "unnamed-song",
+                                    "playerName": "   ",
+                                    "title": "Unnamed Track",
+                                    "artist": "Test Artist",
+                                    "album": "Test Album",
+                                    "duration": 200,
+                                    "positionMs": 1000,
+                                    "state": "playing",
+                                },
+                            ]
+                        },
+                    }
+                }).encode(),
+            )
+
+            if os.path.exists(subsonic.ENDPOINT_FILE):
+                os.unlink(subsonic.ENDPOINT_FILE)
+            write_config(
+                url=BASE,
+                controllers=[
+                    {"player": "KodiDup", "type": "kodi", "url": url_a, "user": "k", "password": "secret"},
+                    {"player": " KodiDup\n", "type": "kodi", "url": url_b, "user": "k", "password": "secret"},
+                    {"player": "KodiUnique", "type": "kodi", "url": url_u, "user": "k", "password": "secret"},
+                    {"player": "UnsupportedPlayer", "type": "other", "url": url_a},
+                    {"player": "unknown", "type": "kodi", "url": url_a},
+                ],
+            )
+
+            # poll.py: KodiDup fails closed (neither srv_a nor srv_b probed); KodiUnique probed;
+            # UnsupportedPlayer and blank playerName are not controllable and do not probe srv_a.
+            p_poll = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh")],
+                env=os.environ.copy(), capture_output=True, text=True, check=True,
+            )
+            d_poll = json.loads(p_poll.stdout)
+            self.assertTrue(d_poll["ok"])
+            by_song = {s["song_id"]: s for s in d_poll["sessions"]}
+
+            self.assertFalse(by_song["dup-song"]["controllable"])
+            self.assertFalse(by_song["dup-song"]["confirmed"])
+            self.assertIn("Multiple controllers", by_song["dup-song"]["control_error"])
+
+            self.assertTrue(by_song["uniq-song"]["controllable"])
+            self.assertTrue(by_song["uniq-song"]["confirmed"])
+            self.assertIsNone(by_song["uniq-song"]["control_error"])
+
+            self.assertFalse(by_song["other-song"]["controllable"])
+            self.assertIn("Unsupported controller type", by_song["other-song"]["control_error"])
+
+            self.assertFalse(by_song["unnamed-song"]["controllable"])
+            self.assertEqual(by_song["unnamed-song"]["player"], "unknown")
+            self.assertIn("No remote control", by_song["unnamed-song"]["control_error"])
+
+            self.assertEqual(kodi_hits["a"], 0)
+            self.assertEqual(kodi_hits["b"], 0)
+            self.assertEqual(kodi_hits["u"], 1)
+
+            # control.py: KodiDup fails closed with zero /rest/ping and zero Kodi RPC hits.
+            Handler.hits.clear()
+            p_dup = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiDup", "playpause"],
+                env=os.environ.copy(), capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_dup.returncode, 0)
+            d_dup = json.loads(p_dup.stdout)
+            self.assertFalse(d_dup["ok"])
+            self.assertIn("multiple controllers", d_dup["error"])
+            self.assertEqual(Handler.hits.get("/rest/ping", 0), 0)
+            self.assertEqual(kodi_hits["a"], 0)
+            self.assertEqual(kodi_hits["b"], 0)
+
+            # control.py: KodiUnique succeeds on the exact same controller srv_u.
+            p_uniq = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh"), "control", "KodiUnique", "playpause"],
+                env=os.environ.copy(), capture_output=True, text=True, check=True,
+            )
+            d_uniq = json.loads(p_uniq.stdout)
+            self.assertTrue(d_uniq["ok"])
+            self.assertEqual(d_uniq["player"], "KodiUnique")
+            self.assertEqual(kodi_hits["a"], 0)
+            self.assertEqual(kodi_hits["b"], 0)
+            self.assertEqual(kodi_hits["u"], 3)  # 1 poll + GetActivePlayers + PlayPause
+        finally:
+            for srv, th in ((srv_a, th_a), (srv_b, th_b), (srv_u, th_u)):
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -448,6 +448,55 @@ def is_lan_only_controller(ctl):
     return is_http_url(url) or is_private_host(url)
 
 
+def controller_map(cfg):
+    """Index configured controllers by normalized player name.
+
+    Returns (controllers, duplicates):
+      - `controllers` maps each unique normalized player name to its config dict.
+      - `duplicates` is the set of normalized player names that appear more
+        than once in `cfg["controllers"]`.
+
+    Duplicate normalized player names are excluded from `controllers` so
+    `poll.py` and `control.py` fail closed identically instead of probing one
+    device and commanding another.
+    """
+    raw = cfg.get("controllers") if isinstance(cfg, dict) else None
+    controllers = {}
+    duplicates = set()
+    if isinstance(raw, list):
+        for c in raw:
+            if not isinstance(c, dict):
+                continue
+            pname = clean_str(c.get("player"), MAX_STRING_LEN)
+            if not pname:
+                continue
+            if pname in duplicates:
+                continue
+            if pname in controllers:
+                del controllers[pname]
+                duplicates.add(pname)
+            else:
+                controllers[pname] = c
+    return controllers, duplicates
+
+
+def find_controller(cfg, player):
+    """Resolve a single unambiguous controller for normalized `player`.
+
+    Returns (controller_dict_or_None, error_message_or_None).
+    """
+    pname = clean_str(player, MAX_STRING_LEN)
+    if not pname:
+        return None, None
+    controllers, duplicates = controller_map(cfg)
+    if pname in duplicates:
+        return (
+            None,
+            "multiple controllers configured for %s — player names must be unique" % pname,
+        )
+    return controllers.get(pname), None
+
+
 def _default_port(scheme):
     return 443 if scheme == "https" else 80
 
