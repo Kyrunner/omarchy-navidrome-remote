@@ -14,6 +14,7 @@ The server genuinely does not know playback ended. Only the client does.
 
 import base64
 import json
+import time
 import urllib.request
 
 import subsonic
@@ -26,19 +27,18 @@ COMMAND_TIMEOUT = 8.0
 MAX_REPLY_BYTES = 1024 * 1024
 
 
-class _NoRedirects(urllib.request.HTTPRedirectHandler):
-    """Never replay Basic-auth credentials onto a redirect target."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 _OPENER = urllib.request.build_opener(
-    subsonic._HttpsOnlyProxyHandler, subsonic._PrivateHTTPHandler, _NoRedirects
+    subsonic._HttpsOnlyProxyHandler,
+    subsonic._PrivateHTTPHandler,
+    subsonic._DeadlineHTTPSHandler,
+    subsonic._NoRedirects,
 )
 
 
 def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
+    if timeout <= 0:
+        raise TimeoutError("timed out")
+    deadline = time.monotonic() + timeout
     base = str(ctl.get("url") or "").rstrip("/")
     subsonic.check_url(base, "controller url", lan_only=True)
     url = base + "/jsonrpc"
@@ -52,9 +52,12 @@ def rpc(ctl, method, params=None, timeout=COMMAND_TIMEOUT):
     req = urllib.request.Request(
         url, data=json.dumps(body).encode(), headers=headers
     )
+    req._deadline = deadline
     with _OPENER.open(req, timeout=timeout) as r:
         if r.geturl() != url:
             raise subsonic.EndpointRefused("redirected")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
         data = r.read(MAX_REPLY_BYTES + 1)
     if len(data) > MAX_REPLY_BYTES:
         raise ValueError("reply is over the byte cap")
@@ -66,15 +69,17 @@ def active_audio_player(ctl, timeout=COMMAND_TIMEOUT):
     return next((p for p in players if p.get("type") == "audio"), None) or (players[0] if players else None)
 
 
-def is_playing(ctl):
+def is_playing(ctl, timeout=LIVENESS_TIMEOUT):
     """True / False / None.
 
     None means "could not ask" -- a Kodi that is off or unreachable. The caller
     must not treat that as False, or a network blip would make a live session
     vanish from the bar.
     """
+    if timeout <= 0:
+        return None
     try:
-        return active_audio_player(ctl, timeout=LIVENESS_TIMEOUT) is not None
+        return active_audio_player(ctl, timeout=timeout) is not None
     except Exception:
         return None
 

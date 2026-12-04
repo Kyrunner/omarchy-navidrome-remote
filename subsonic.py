@@ -7,6 +7,7 @@ media client over that client's own protocol, not to Navidrome.
 
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -159,14 +160,119 @@ def build_url(base, user, password, endpoint, extra=""):
     return "%s/rest/%s?%s%s" % (base.rstrip("/"), endpoint, q, ("&" + extra) if extra else "")
 
 
+class _DeadlineSocket:
+    """Socket wrapper enforcing an end-to-end wall-clock deadline on every I/O
+    operation (request writes, response status/headers, and body reads)."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+        self._io_refs = 0
+        self._closed = False
+
+    def _arm(self):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(remaining)
+
+    def recv(self, *args, **kwargs):
+        self._arm()
+        return self._sock.recv(*args, **kwargs)
+
+    def recv_into(self, *args, **kwargs):
+        self._arm()
+        return self._sock.recv_into(*args, **kwargs)
+
+    def send(self, *args, **kwargs):
+        self._arm()
+        return self._sock.send(*args, **kwargs)
+
+    def sendall(self, data, *args, **kwargs):
+        view = memoryview(data)
+        total = len(view)
+        sent = 0
+        while sent < total:
+            self._arm()
+            n = self._sock.send(view[sent:], *args, **kwargs)
+            if n == 0:
+                raise ConnectionResetError("socket connection broken")
+            sent += n
+
+    def makefile(self, mode="r", buffering=None, *,
+                 encoding=None, errors=None, newline=None):
+        if not set(mode) <= {"r", "w", "b"}:
+            raise ValueError("invalid mode %r (only r, w, b allowed)" % (mode,))
+        writing = "w" in mode
+        reading = "r" in mode or not writing
+        binary = "b" in mode
+        rawmode = ("r" if reading else "") + ("w" if writing else "")
+        raw = socket.SocketIO(self, rawmode)
+        self._io_refs += 1
+        if buffering is None:
+            buffering = -1
+        if buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            if not binary:
+                raise ValueError("unbuffered streams must be binary")
+            return raw
+        if reading and writing:
+            buf = io.BufferedRWPair(raw, raw, buffering)
+        elif reading:
+            buf = io.BufferedReader(raw, buffering)
+        else:
+            buf = io.BufferedWriter(raw, buffering)
+        if binary:
+            return buf
+        return io.TextIOWrapper(buf, io.text_encoding(encoding), errors, newline)
+
+    def _decref_socketios(self):
+        if self._io_refs > 0:
+            self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._sock.close()
+
+    def close(self):
+        self._closed = True
+        if self._io_refs <= 0:
+            self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _request_deadline(req):
+    deadline = getattr(req, "_deadline", None)
+    if deadline is not None:
+        return deadline
+    timeout = getattr(req, "timeout", None)
+    if isinstance(timeout, (int, float)):
+        return time.monotonic() + timeout
+    return None
+
+
 class _PrivateHTTPConnection(http.client.HTTPConnection):
     """Plain HTTP connection restricted to private or loopback IP addresses.
 
     Resolves the host once, requires every returned IP to be private/loopback,
     connects directly to that verified sockaddr (eliminating DNS-rebinding
-    TOCTOU), and confirms getpeername() before returning so authentication data
-    is never written to a public peer.
+    TOCTOU), confirms getpeername() before returning so authentication data is
+    never written to a public peer, and enforces any wall-clock deadline on the
+    socket.
     """
+
+    def __init__(self, *args, deadline=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def _remaining(self):
+        if self._deadline is None:
+            return self.timeout
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        return remaining
 
     def connect(self):
         if self._tunnel_host:
@@ -178,9 +284,10 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
         for af, socktype, proto, _canonname, sockaddr in infos:
             sock = None
             try:
+                remaining = self._remaining()
                 sock = socket.socket(af, socktype, proto)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    sock.settimeout(self.timeout)
+                if remaining is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(remaining)
                 if self.source_address:
                     sock.bind(self.source_address)
                 sock.connect(sockaddr)
@@ -190,9 +297,13 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
                     pass
-                self.sock = sock
+                if self._deadline is not None:
+                    self._remaining()
+                    self.sock = _DeadlineSocket(sock, self._deadline)
+                else:
+                    self.sock = sock
                 return
-            except EndpointRefused:
+            except (EndpointRefused, TimeoutError):
                 if sock is not None:
                     sock.close()
                 raise
@@ -205,13 +316,94 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
         raise EndpointRefused(_HTTP_PRIVATE_MSG)
 
 
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection enforcing an end-to-end wall-clock deadline across TCP
+    connect, optional proxy tunnel, TLS handshake, response headers, and body."""
+
+    def __init__(self, *args, deadline=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+
+    def _remaining(self):
+        if self._deadline is None:
+            return self.timeout
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        return remaining
+
+    def connect(self):
+        if self._deadline is None:
+            super().connect()
+            return
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError("getaddrinfo returns an empty list")
+        sock = None
+        last_err = None
+        for af, socktype, proto, _canonname, sockaddr in infos:
+            cand = None
+            try:
+                remaining = self._remaining()
+                cand = socket.socket(af, socktype, proto)
+                cand.settimeout(remaining)
+                if self.source_address:
+                    cand.bind(self.source_address)
+                cand.connect(sockaddr)
+                sock = cand
+                break
+            except TimeoutError:
+                if cand is not None:
+                    cand.close()
+                raise
+            except OSError as e:
+                last_err = e
+                if cand is not None:
+                    cand.close()
+        if sock is None:
+            raise last_err or OSError("could not connect")
+        try:
+            if self._tunnel_host:
+                self.sock = _DeadlineSocket(sock, self._deadline)
+                self._tunnel()
+                # Unwrap raw socket for TLS; _tunnel() already closed its response.
+                self.sock = None
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            sock.settimeout(self._remaining())
+            ssl_sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+            sock = ssl_sock
+            self._remaining()
+            self.sock = _DeadlineSocket(ssl_sock, self._deadline)
+        except BaseException:
+            if self.sock is not None:
+                self.sock.close()
+                self.sock = None
+            else:
+                sock.close()
+            raise
+
+
 class _PrivateHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the private-address boundary on every plain-HTTP connection."""
+    """Enforce the private-address boundary and wall-clock deadline on plain HTTP."""
 
     def http_open(self, req):
         if req.has_proxy():
             raise EndpointRefused("http cannot use a proxy")
-        return self.do_open(_PrivateHTTPConnection, req)
+        return self.do_open(_PrivateHTTPConnection, req, deadline=_request_deadline(req))
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    """Enforce the wall-clock deadline on HTTPS connections."""
+
+    def https_open(self, req):
+        return self.do_open(
+            _DeadlineHTTPSConnection,
+            req,
+            context=self._context,
+            deadline=_request_deadline(req),
+        )
 
 
 class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
@@ -242,45 +434,70 @@ def _default_port(scheme):
     return 443 if scheme == "https" else 80
 
 
+def _effective_port(parts):
+    port = parts.port
+    if port is None:
+        return _default_port(parts.scheme)
+    if not (1 <= port <= 65535):
+        raise ValueError("invalid port")
+    return port
+
+
 def _is_safe_redirect(old_url, new_url):
-    """A redirect re-sends the credentials in the query string, so it may only
-    stay on the same scheme and origin, or upgrade to HTTPS on the same host."""
+    """A redirect re-sends credentials in the query string, so HTTPS redirects
+    must stay strictly on the same origin (scheme, host, port). Plain HTTP
+    redirects may stay on the same origin or upgrade from default HTTP (port 80)
+    to default HTTPS (port 443) on the same host."""
     old, new = urllib.parse.urlsplit(old_url), urllib.parse.urlsplit(new_url)
+    if old.scheme not in ("http", "https") or not old.hostname:
+        return False
     if new.scheme not in ("http", "https") or not new.hostname:
         return False
     if new.username is not None or new.password is not None:
         return False
     try:
-        old_port = old.port or _default_port(old.scheme)
-        new_port = new.port or _default_port(new.scheme)
+        old_port = _effective_port(old)
+        new_port = _effective_port(new)
     except ValueError:
         return False
     same_origin = (new.scheme, new.hostname, new_port) == (old.scheme, old.hostname, old_port)
-    same_host_https = new.scheme == "https" and new.hostname == old.hostname
-    return same_origin or same_host_https
+    http_to_https_upgrade = (
+        old.scheme == "http"
+        and new.scheme == "https"
+        and new.hostname == old.hostname
+        and old_port == 80
+        and new_port == 443
+    )
+    return same_origin or http_to_https_upgrade
 
 
 _opener = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
+    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _DeadlineHTTPSHandler, _NoRedirects
 )
 
 
 def raw(url, timeout, limit=MAX_JSON_BYTES):
     """GET url and return at most `limit` bytes; anything larger raises TooLarge.
 
-    Safe same-origin and same-host HTTPS-upgrade redirects are followed
-    explicitly (up to MAX_REDIRECTS hops) while closing each intermediate 3xx
-    response immediately without reading its body.
+    Enforces an end-to-end wall-clock deadline of `timeout` seconds across
+    connect, TLS handshake, redirect hops, response headers, and body reads.
+    Safe same-origin redirects and default-port HTTP-to-HTTPS upgrades are
+    followed explicitly (up to MAX_REDIRECTS hops) while closing each
+    intermediate 3xx response immediately without reading its body.
     """
+    if timeout <= 0:
+        raise TimeoutError("timed out")
     deadline = time.monotonic() + timeout
     current = url
     for hop in range(MAX_REDIRECTS + 1):
         check_url(current, "url", lan_only=True)
-        remaining = timeout if hop == 0 else (deadline - time.monotonic())
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("timed out")
+        req = urllib.request.Request(current)
+        req._deadline = deadline
         try:
-            with _opener.open(current, timeout=remaining) as r:
+            with _opener.open(req, timeout=remaining) as r:
                 try:
                     declared = int(r.headers.get("Content-Length") or 0)
                 except ValueError:
@@ -289,6 +506,8 @@ def raw(url, timeout, limit=MAX_JSON_BYTES):
                     raise TooLarge(
                         "response of %d bytes is over the %d byte cap" % (declared, limit)
                     )
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("timed out")
                 data = r.read(limit + 1)
             if len(data) > limit:
                 raise TooLarge("response is over the %d byte cap" % limit)

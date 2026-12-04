@@ -32,6 +32,7 @@ Item {
 
   property string busyKey: ""         // "<player>/<action>" while in flight
   property string actionError: ""
+  property bool pollTimedOut: false
 
   readonly property int count: sessions ? sessions.length : 0
   readonly property bool anyPlaying: {
@@ -52,8 +53,16 @@ Item {
     running: false
     stdout: StdioCollector {
       onStreamFinished: {
+        var timedOut = svc.pollTimedOut
+        svc.pollTimedOut = false
         var raw = this.text ? this.text.trim() : ""
-        if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
+        if (raw === "") {
+          svc.stale = svc.count > 0
+          svc.ok = false
+          svc.error = timedOut ? "timed out" : "no output"
+          readiness.failed()
+          return
+        }
         try {
           let d = JSON.parse(raw)
           svc.ok = !!d.ok
@@ -76,6 +85,21 @@ Item {
     }
   }
 
+  // Hard wall-clock backstop for a stalled poll process (e.g. a hung DNS
+  // lookup outside Python's socket deadlines) so poll.running cannot stay
+  // wedged and block future status updates.
+  Timer {
+    id: pollWatchdog
+    interval: 25000
+    running: poll.running
+    repeat: false
+    onTriggered: {
+      if (!poll.running) return
+      svc.pollTimedOut = true
+      poll.running = false
+    }
+  }
+
   Process {
     id: action
     running: false
@@ -93,7 +117,11 @@ Item {
     }
   }
 
-  function refresh() { if (!poll.running) poll.running = true }
+  function refresh() {
+    if (poll.running) return
+    svc.pollTimedOut = false
+    poll.running = true
+  }
 
   function control(player, act) {
     if (action.running || busyKey !== "") return

@@ -138,6 +138,10 @@ def main():
     controllers = {c.get("player"): c for c in (cfg.get("controllers") or []) if c.get("player")}
     web = subsonic.link_base(cfg)
     cache = subsonic.load_json(STARRED_FILE, {})
+    # Bound all secondary enrichment fetches (liveness, cover art, starred) to
+    # one shared wall-clock budget so slow secondary replies cannot stretch a
+    # multi-session poll past its deadline.
+    enrich_deadline = time.monotonic() + timeout
 
     sessions = []
     for e in entries:
@@ -173,7 +177,9 @@ def main():
         # playback ended -- only the client does, so ask the client.
         alive = None
         if ctl and ctl.get("type") == "kodi" and control_error is None:
-            alive = kodi.is_playing(ctl)   # True / False / None ("could not ask")
+            rem = enrich_deadline - time.monotonic()
+            if rem > 0:
+                alive = kodi.is_playing(ctl, timeout=min(kodi.LIVENESS_TIMEOUT, rem))   # True / False / None ("could not ask")
         if alive is False:
             continue
         # No controller, or the controller could not be reached: fall back to the
@@ -212,8 +218,8 @@ def main():
             "paused": (e.get("state") or "playing") != "playing",
             "confirmed": confirmed,
             "minutes_ago": minutes_ago,
-            "cover": cover_path(base, cfg, e.get("coverArt"), timeout),
-            "starred": starred_state(base, cfg, song_id, timeout, cache),
+            "cover": cover_path(base, cfg, e.get("coverArt"), max(0.0, enrich_deadline - time.monotonic())),
+            "starred": starred_state(base, cfg, song_id, max(0.0, enrich_deadline - time.monotonic()), cache),
             "web_url": web_url,
             "controllable": control_error is None,
             "control_error": control_error,

@@ -116,14 +116,19 @@ one good poll clears it.
   at the socket connection layer: DNS is resolved once, every resolved address
   and the connected peer must be private or loopback before any authentication
   data is sent (hostnames are never trusted by spelling). Any other destination
-  is rejected and reported, e.g. `public_url must be https`. Redirects are
-  followed only on the same origin or when upgrading to HTTPS on the same host.
-- **Bounded reads.** API answers are read up to 1 MiB and cover art up to 2 MiB;
-  a larger answer is dropped before it is parsed or written, and intermediate
-  redirect responses are closed immediately without reading their bodies (capped
-  at 5 hops). Cached covers must look like an image (JPEG, PNG, GIF, WebP), and
-  the cache is capped at 100 files and 32 MiB, oldest evicted first. Replies
-  from a controlled client are capped at 1 MiB.
+  is rejected and reported, e.g. `public_url must be https`. HTTPS redirects
+  are followed only on the exact same origin (scheme, host, and port); plain
+  HTTP redirects stay on the same origin or upgrade from default port 80 to
+  HTTPS on port 443 of the same host.
+- **Bounded reads and wall-clock deadlines.** API answers are read up to 1 MiB
+  and cover art up to 2 MiB; a larger answer is dropped before it is parsed or
+  written, and intermediate redirect responses are closed immediately without
+  reading their bodies (capped at 5 hops). Every request enforces an end-to-end
+  wall-clock deadline across connection, TLS handshake, redirects, response
+  headers, and body reads so slow-trickle servers cannot stall polls, backed by
+  a poll process watchdog in the service. Cached covers must look like an image
+  (JPEG, PNG, GIF, WebP), and the cache is capped at 100 files and 32 MiB,
+  oldest evicted first. Replies from a controlled client are capped at 1 MiB.
 - **Plain text only.** Titles, artists, albums, player names and error text come
   from a server or client, so every `Text` element sets
   `textFormat: Text.PlainText`; nothing is ever interpreted as markup.

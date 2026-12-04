@@ -16,12 +16,17 @@ import http.client
 import http.server
 import json
 import os
+import shutil
 import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -141,16 +146,72 @@ class HttpsRule(unittest.TestCase):
         Handler.routes["/rest/hop_https"] = (302, {"Location": "https://evil.example.com/rest/ok"}, b"")
         Handler.routes["/rest/hop_proto_rel"] = (302, {"Location": "//evil.example.com/rest/ok"}, b"")
         Handler.routes["/rest/hop_port"] = (302, {"Location": "http://127.0.0.1:%d/rest/ok" % (SERVER.server_address[1] + 1)}, b"")
+        Handler.routes["/rest/hop_https_non80"] = (302, {"Location": "https://127.0.0.1/rest/ok"}, b"")
+        Handler.routes["/rest/hop_https_port"] = (302, {"Location": "https://127.0.0.1:8443/rest/ok"}, b"")
         Handler.routes["/rest/hop_userinfo"] = (302, {"Location": "https://user@127.0.0.1/rest/ok"}, b"")
         Handler.routes["/rest/hop_file"] = (302, {"Location": "file:///etc/passwd"}, b"")
         Handler.routes["/rest/ok"] = (200, {}, b"{}")
         for path in ("/rest/hop", "/rest/hop_https", "/rest/hop_proto_rel",
-                     "/rest/hop_port", "/rest/hop_userinfo", "/rest/hop_file"):
+                     "/rest/hop_port", "/rest/hop_https_non80", "/rest/hop_https_port",
+                     "/rest/hop_userinfo", "/rest/hop_file"):
             with self.assertRaises(urllib.error.HTTPError, msg=path):
                 subsonic.raw(BASE + path, 5)
         self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/rest/ping", "http://music.example.com/rest/ping"))
         self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "http://127.0.0.1:99999/b"))
-        self.assertTrue(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1/b"))
+
+    def test_https_redirect_stays_same_origin_and_http_upgrade_is_constrained(self):
+        # HTTPS redirects must stay strictly on the same origin (scheme, host, port).
+        self.assertTrue(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com/b"))
+        self.assertTrue(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com:443/b"))
+        self.assertTrue(subsonic._is_safe_redirect("https://music.example.com:8443/a", "https://music.example.com:8443/b"))
+        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com:8443/b"))
+        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com:8443/a", "https://music.example.com/b"))
+        self.assertFalse(subsonic._is_safe_redirect("https://music.example.com/a", "https://music.example.com:0/b"))
+        self.assertFalse(subsonic._is_safe_redirect("https://[fe80::1]/a", "https://[fe80::1]:8443/b"))
+
+        # HTTP-to-HTTPS upgrade is explicitly constrained to default port 80 -> 443 on the same host.
+        self.assertTrue(subsonic._is_safe_redirect("http://127.0.0.1/a", "https://127.0.0.1/b"))
+        self.assertTrue(subsonic._is_safe_redirect("http://127.0.0.1:80/a", "https://127.0.0.1:443/b"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1/a", "https://127.0.0.1:8443/b"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1/b"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1:4533/b"))
+        self.assertFalse(subsonic._is_safe_redirect("http://127.0.0.1:4533/a", "https://127.0.0.1:8443/b"))
+
+    def test_https_redirect_to_different_port_is_refused_end_to_end(self):
+        cert, key = _make_test_cert(self)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(cert, key)
+        cli_ctx = ssl.create_default_context(cafile=cert)
+
+        tls_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls_srv.socket = srv_ctx.wrap_socket(tls_srv.socket, server_side=True)
+        port = tls_srv.server_address[1]
+        t = threading.Thread(target=tls_srv.serve_forever, daemon=True)
+        t.start()
+
+        Handler.routes["/tls/ok"] = (200, {}, b"{}")
+        Handler.routes["/tls/hop_same"] = (302, {"Location": "https://127.0.0.1:%d/tls/ok" % port}, b"")
+        Handler.routes["/tls/hop_port"] = (302, {"Location": "https://127.0.0.1:%d/tls/ok" % (port + 1)}, b"")
+        Handler.routes["/tls/hop_443"] = (302, {"Location": "https://127.0.0.1/tls/ok"}, b"")
+
+        orig_opener = subsonic._opener
+        subsonic._opener = urllib.request.build_opener(
+            subsonic._HttpsOnlyProxyHandler,
+            subsonic._PrivateHTTPHandler,
+            subsonic._DeadlineHTTPSHandler(context=cli_ctx),
+            subsonic._NoRedirects,
+        )
+        try:
+            self.assertEqual(subsonic.raw("https://127.0.0.1:%d/tls/hop_same" % port, 5), b"{}")
+            for path in ("/tls/hop_port", "/tls/hop_443"):
+                with self.assertRaises(urllib.error.HTTPError, msg=path) as cm:
+                    subsonic.raw("https://127.0.0.1:%d%s" % (port, path), 5)
+                self.assertIn("refused unsafe redirect", str(cm.exception))
+        finally:
+            subsonic._opener = orig_opener
+            tls_srv.shutdown()
+            tls_srv.server_close()
+            t.join(timeout=2)
 
     def test_redirect_on_the_same_host_still_works(self):
         Handler.routes["/rest/hop2"] = (302, {"Location": BASE + "/rest/ok"}, b"")
@@ -339,6 +400,229 @@ class CoverCache(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(poll.COVER_DIR)), ["c3.img", "c4.img", "c5.img"])
         poll.prune(poll.COVER_DIR, ".img", 2, 10 ** 9)                # count cap: 2 newest stay
         self.assertEqual(sorted(os.listdir(poll.COVER_DIR)), ["c4.img", "c5.img"])
+
+
+_TEST_CERT_PATHS = None
+
+
+def _make_test_cert(testcase):
+    global _TEST_CERT_PATHS
+    if _TEST_CERT_PATHS is not None:
+        return _TEST_CERT_PATHS
+    if not shutil.which("openssl"):
+        testcase.skipTest("openssl not installed")
+    cert = os.path.join(TMP.name, "test-cert.pem")
+    key = os.path.join(TMP.name, "test-key.pem")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", key, "-out", cert, "-days", "1",
+            "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _TEST_CERT_PATHS = (cert, key)
+    return _TEST_CERT_PATHS
+
+
+def _start_raw_tcp_server(handler_fn, max_conns=4, ssl_ctx=None):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(8)
+    srv.settimeout(0.1)
+    stop = threading.Event()
+
+    def serve():
+        count = 0
+        while not stop.is_set() and count < max_conns:
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            conn.settimeout(None)
+            count += 1
+
+            def run(c=conn):
+                try:
+                    if ssl_ctx is not None:
+                        c = ssl_ctx.wrap_socket(c, server_side=True)
+                    with c:
+                        handler_fn(c, stop)
+                except OSError:
+                    pass
+
+            threading.Thread(target=run, daemon=True).start()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return srv, port, stop, thread
+
+
+class WallClockDeadlines(unittest.TestCase):
+    def test_zero_or_negative_timeout_fails_immediately(self):
+        for t in (0, -1):
+            with self.assertRaises(TimeoutError):
+                subsonic.raw(BASE + "/rest/ok", t)
+
+    def test_slow_headers_enforce_wall_clock_deadline(self):
+        def handle(conn, stop):
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\n")
+            for i in range(40):
+                if stop.wait(0.08):
+                    return
+                conn.sendall(("X-Slow-%d: value\r\n" % i).encode())
+
+        srv, port, stop, thread = _start_raw_tcp_server(handle)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                subsonic.raw("http://127.0.0.1:%d/slow-hdr" % port, timeout=0.35)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, "slow headers exceeded wall-clock deadline: %.2fs" % elapsed)
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_slow_body_enforces_wall_clock_deadline(self):
+        def handle(conn, stop):
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            for _ in range(40):
+                if stop.wait(0.08):
+                    return
+                conn.sendall(b"a")
+
+        srv, port, stop, thread = _start_raw_tcp_server(handle)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                subsonic.raw("http://127.0.0.1:%d/slow-body" % port, timeout=0.35)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, "slow body exceeded wall-clock deadline: %.2fs" % elapsed)
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_slow_chunked_body_enforces_wall_clock_deadline(self):
+        def handle(conn, stop):
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            for _ in range(40):
+                if stop.wait(0.08):
+                    return
+                conn.sendall(b"1\r\nx\r\n")
+
+        srv, port, stop, thread = _start_raw_tcp_server(handle)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                subsonic.raw("http://127.0.0.1:%d/slow-chunked" % port, timeout=0.35)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, "slow chunked body exceeded wall-clock deadline: %.2fs" % elapsed)
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_slow_redirect_chain_shares_wall_clock_deadline(self):
+        def handle(conn, stop):
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 302 Found\r\n")
+            if stop.wait(0.15):
+                return
+            conn.sendall(b"Location: /hop\r\nContent-Length: 0\r\n\r\n")
+
+        srv, port, stop, thread = _start_raw_tcp_server(handle, max_conns=8)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                subsonic.raw("http://127.0.0.1:%d/hop" % port, timeout=0.35)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.9, "slow redirect chain exceeded wall-clock deadline: %.2fs" % elapsed)
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_slow_https_headers_and_body_enforce_wall_clock_deadline(self):
+        cert, key = _make_test_cert(self)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(cert, key)
+        cli_ctx = ssl.create_default_context(cafile=cert)
+
+        def handle(conn, stop):
+            req = conn.recv(4096)
+            if b"GET /fast " in req:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                return
+            if b"GET /slow-hdr " in req:
+                conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                for i in range(40):
+                    if stop.wait(0.08):
+                        return
+                    conn.sendall(("X-Slow-%d: value\r\n" % i).encode())
+                return
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            for _ in range(40):
+                if stop.wait(0.08):
+                    return
+                conn.sendall(b"a")
+
+        srv, port, stop, thread = _start_raw_tcp_server(handle, max_conns=4, ssl_ctx=srv_ctx)
+        orig_opener = subsonic._opener
+        subsonic._opener = urllib.request.build_opener(
+            subsonic._HttpsOnlyProxyHandler,
+            subsonic._PrivateHTTPHandler,
+            subsonic._DeadlineHTTPSHandler(context=cli_ctx),
+            subsonic._NoRedirects,
+        )
+        try:
+            self.assertEqual(subsonic.raw("https://127.0.0.1:%d/fast" % port, timeout=2.0), b"{}")
+            for path in ("/slow-hdr", "/slow-body"):
+                t0 = time.monotonic()
+                with self.assertRaises(TimeoutError, msg=path):
+                    subsonic.raw("https://127.0.0.1:%d%s" % (port, path), timeout=0.35)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.0, "HTTPS %s exceeded deadline: %.2fs" % (path, elapsed))
+        finally:
+            subsonic._opener = orig_opener
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
+
+    def test_kodi_slow_body_enforces_wall_clock_deadline(self):
+        def handle(conn, stop):
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n")
+            for _ in range(40):
+                if stop.wait(0.08):
+                    return
+                conn.sendall(b" ")
+
+        srv, port, stop, thread = _start_raw_tcp_server(handle)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                kodi.rpc(
+                    {"url": "http://127.0.0.1:%d" % port, "user": "u", "password": "p"},
+                    "Player.GetActivePlayers",
+                    timeout=0.35,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, "kodi slow body exceeded wall-clock deadline: %.2fs" % elapsed)
+        finally:
+            stop.set()
+            srv.close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":
