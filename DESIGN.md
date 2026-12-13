@@ -1,26 +1,27 @@
 # ky.navidrome-remote — design
 
-Shows what is playing on your Navidrome server from *any* client — Kodi, a
-phone, a tablet, cliamp — and controls it where the client allows control.
+Shows active Navidrome **Sessions** from *any* **Player** — Kodi, a phone, a
+tablet, cliamp — and controls playback where a **Controller** is configured.
 
 Verified against Navidrome **0.63.2** and Kodi JSON-RPC **13.10** on 2026-08-11.
+
+Canonical domain vocabulary lives in [GLOSSARY.md](./GLOSSARY.md). Hard-to-reverse
+architectural trade-offs are recorded as ADRs:
+
+- [ADR 0001 — Stateless Python backend and sanitized cover cache](./docs/adr/0001-stateless-python-backend-and-sanitized-cover-cache.md)
+- [ADR 0002 — Universal Navidrome display vs direct Controller liveness and transport](./docs/adr/0002-direct-controller-liveness-and-transport-split.md)
+- [ADR 0003 — LAN-first sticky failover and Controller network guard](./docs/adr/0003-lan-first-sticky-failover-and-controller-network-guard.md)
 
 ## The split that defines this plugin
 
 **Display is universal. Control is not.**
 
-Subsonic is a streaming protocol. It will tell you what is playing, but it has
-no transport endpoints — there is no `pause` in the API, because the server does
-not own playback, the client does. Anything that pauses music has to talk to the
-client directly.
-
-- **Kodi** exposes JSON-RPC (`Player.PlayPause`, `Player.GoTo`, `Player.Stop`).
-- **Phone and tablet Subsonic apps** expose nothing. There is no remote API to
-  call, and no amount of design work creates one.
-
-So the widget shows every session and lights the transport buttons only for
-sessions it can actually reach. A disabled button that says why beats a button
-that looks alive and silently does nothing.
+Subsonic reports active **Sessions** across every **Player** but exposes no
+transport endpoints, so playback control and liveness checks talk directly to a
+configured **Controller** (currently Kodi JSON-RPC). Sessions without a
+**Controller** still appear with live progress and server-side **Star** support,
+with transport buttons disabled and an explicit reason shown (see
+[ADR 0002](./docs/adr/0002-direct-controller-liveness-and-transport-split.md)).
 
 ## What Navidrome gives us
 
@@ -33,13 +34,13 @@ Navidrome's `getNowPlaying` carries fields beyond stock Subsonic:
 ```
 
 `positionMs` advances in real time and `state` reports `playing`/`paused`, so a
-live progress bar works for **every** client, not just the controllable ones.
-`playerName` is what maps a session to a controller.
+live progress bar works for **every** **Player**, not just controllable ones.
+`playerName` maps a **Session** to at most one **Controller**.
 
 Auth is Subsonic token auth: a fresh random salt per request and
 `md5(password + salt)`, so the password itself never crosses the wire.
 
-## Two endpoints, and why the order matters
+## Endpoint routing and security boundaries
 
 ```json
 {
@@ -54,80 +55,55 @@ Auth is Subsonic token auth: a fresh random salt per request and
 }
 ```
 
-At a 5s poll this widget makes **17,280 requests a day**. Sent through a public
-edge running Traefik + geoblock + CrowdSec + rate limiting, that is a steady
-drum on your own defences, and the reward for tripping them is your own IP
-getting banned. The LAN path is therefore the default, not merely the fast one.
+Polls always try the **LAN Endpoint** (`url`) first and fall back to the
+**Public Endpoint** (`public_url`) only on failure, backing off both steady
+polls and retries to 20s and holding a 10-minute **Public Sticky Window** in
+`~/.local/state/omarchy-navidrome/endpoint.json` before re-probing LAN (see
+[ADR 0001](./docs/adr/0001-stateless-python-backend-and-sanitized-cover-cache.md)
+and [ADR 0003](./docs/adr/0003-lan-first-sticky-failover-and-controller-network-guard.md)
+for the rationale).
 
-Both `public_url` and non-loopback `url` must use verified HTTPS, and plain
-HTTP for `url` is limited strictly to loopback (`127.0.0.0/8`, `::1`): every
-request carries the user name, salt and token in its query string, so an
-unattended LAN re-probe on an overlapping RFC 1918 network can never leak
-Subsonic credentials. Kodi controllers configured with `user` or `password`
-Basic credentials also require verified HTTPS for any non-loopback address
-(plain HTTP is restricted strictly to loopback); unauthenticated Kodi
-controllers permit plain HTTP only on loopback, RFC 1918, and IPv6 ULA.
-Plain-HTTP and private-IP controllers are neither probed (`poll.py`) nor
-commanded (`control.py`) while on the `public` endpoint, and `control.py`
-verifies live LAN endpoint reachability before issuing controller requests so
-a stale row after a network change cannot reach a reused private address.
-
-`public_url` exists so the widget keeps working away from home, where it backs
-off to a 20s poll — still responsive enough to track song changes, far below any
-sane rate limit. The **retry** cadence follows the endpoint too: a failing poll
-normally retries every 5s, but on the public path it retries at the backed-off
-20s instead. Being rate-limited is one of the ways that path fails, and answering
-a rate limit by quadrupling the request rate is how a temporary block becomes a
-ban.
-
-### Endpoint selection is persisted, because the backend is not a daemon
-
-`backend.sh` runs as a fresh process on every poll, so it cannot remember which
-endpoint worked. Without persistence, every poll away from home would pay a LAN
-timeout before falling back.
-
-`~/.local/state/omarchy-navidrome/endpoint.json` records the choice with a
-timestamp. LAN is tried first; on failure the plugin switches to public and
-stays there for 10 minutes before re-probing LAN, so walking back through the
-front door restores the fast path on its own.
+- **Transport security:** `public_url`, non-loopback `url`, and non-loopback
+  credentialed Kodi **Controllers** require verified HTTPS; plain HTTP is
+  limited to loopback for credentials and to loopback / RFC 1918 / IPv6 ULA for
+  unauthenticated Kodi **Controllers**.
+- **LAN-only controller guard:** Plain-HTTP and private-IP **Controllers** are
+  never probed or commanded during the **Public Sticky Window**, and
+  `control.py` verifies live **LAN Endpoint** reachability via `ping` before
+  issuing commands.
+- **No auth failover:** Bad credentials never fail over to the **Public Endpoint**.
 
 ## Controllability, and telling apart two different failures
 
-A session is controllable only when its `playerName` matches a configured
-controller. But "no controller" and "controller unreachable" are different
-problems and get different messages:
+A **Session** is controllable only when its **Player** matches one unique
+configured **Controller**. "No controller" and "controller unreachable" get
+distinct messages:
 
 | Situation | Buttons | Message |
 |-----------|---------|---------|
-| Player matches a unique controller, LAN endpoint in use | enabled | — |
-| Player has no controller (phone, tablet) | disabled | "No remote control for `<player>`" |
-| Player has a controller but we are on the public endpoint | disabled | "Kodi is LAN-only — not reachable from here" |
-| Multiple controllers share the normalized `player` name | disabled | "Multiple controllers configured for `<player>` — player names must be unique" |
+| **Player** matches a unique **Controller**, **LAN Endpoint** in use | enabled | — |
+| **Player** has no **Controller** (phone, tablet) | disabled | "No remote control for `<player>`" |
+| **Player** has a **Controller** during the **Public Sticky Window** | disabled | "`<player>` is LAN-only — not reachable from here" |
+| Multiple **Controllers** share the normalized **Player** name | disabled | "Multiple controllers configured for `<player>` — player names must be unique" |
 
-The third row is inferred rather than probed: if the poll itself had to fall
-back to the public endpoint, a controller on a private address is unreachable by
-definition. That costs no extra request and cannot be wrong in the direction
-that matters.
-
-Both `poll.py` and `control.py` resolve controllers through the same
-`subsonic.controller_map()` / `subsonic.find_controller()` helper and fail
-closed on duplicate normalized player names, so a playback command can never
-act on a different device from the one shown.
+The third row is inferred from the active endpoint rather than probed. Both
+`poll.py` and `control.py` resolve controllers through `subsonic.controller_map()`
+/ `subsonic.find_controller()` and fail closed on duplicate normalized **Player**
+names.
 
 ## Cover art
 
-Fetched asynchronously by the backend, never on the poll hot path and never by
-QML. `poll.py` checks only the local cache (`~/.local/state/omarchy-navidrome/covers/`)
-and emits `cover` (a `file:///...` URI if already cached) alongside `cover_id`.
-When a session has no cached cover yet, `NavidromeService.qml` spawns
-`backend.sh cover <coverId>` (`cover.py`) on a dedicated background `Process`
-with a 15s watchdog and a 5-minute negative-cache cooldown.
+`poll.py` never performs cover-art network I/O. It checks only the local cache
+(`~/.local/state/omarchy-navidrome/covers/`) and emits `cover` (a `file:///...`
+URI if already cached) alongside `cover_id`. Missing covers are fetched
+asynchronously by `backend.sh cover <coverId>` (`cover.py`) with a 15s watchdog
+and a 5-minute negative-cache cooldown (see
+[ADR 0001](./docs/adr/0001-stateless-python-backend-and-sanitized-cover-cache.md)).
 
-This keeps Subsonic credentials out of QML entirely and keeps polls fast. Each
-downloaded cover is capped at 2 MiB, structurally validated (PNG, JPEG, WebP,
-or GIF; ≤ 2048 px per dimension and ≤ 4,194,304 pixels; non-animated; exact
-EOF; PNG CRCs and bounded IDAT decompression), stripped of all metadata and
-ancillary chunks, and saved atomically under a SHA-256 `<hash>.<ext>` name
+Each downloaded cover is capped at 2 MiB, structurally validated (PNG, JPEG,
+WebP, or GIF; ≤ 2048 px per dimension and ≤ 4,194,304 pixels; non-animated;
+exact EOF; PNG CRCs and bounded IDAT decompression), stripped of all metadata
+and ancillary chunks, and saved atomically under a SHA-256 `<hash>.<ext>` name
 (0o600 files inside a 0o700 symlink-safe directory). Cached files are
 re-validated on read, and the cache is pruned oldest-first at 100 files / 32 MiB.
 
@@ -140,15 +116,15 @@ re-validated on read, and the cache is pruned oldest-first at 100 files / 32 MiB
 | One session paused | vinyl icon, dimmed |
 | More than one session | vinyl icon + count badge |
 | Failing < 45s, nothing known yet | hidden — the boot case, before the first poll lands |
-| Failing < 45s, sessions known | unchanged: last known session, unmarked — only the hover tooltip flags it as stale |
-| not configured / unreachable / auth failed for 45s | dimmed icon + red `!` |
+| Failing < 45s, **Sessions** known | unchanged: **Stale Snapshot**, unmarked — only the hover tooltip flags it as stale |
+| not configured / unreachable / auth failed (**Fault**) | dimmed icon + red `!` |
 
-A fault keeps its width instead of collapsing, so "broken" and "nothing playing"
-never look the same. The undecided window is the one case that hides rather than
-keeping its width, and only when there is nothing to show — a widget that has a
-session keeps showing it rather than blinking out of the bar mid-session.
+A **Fault** keeps its width instead of collapsing, so "broken" and "nothing playing"
+never look the same. The **Grace Window** hides only when there is nothing to
+show — once **Sessions** are known, the widget keeps showing its **Stale Snapshot**
+rather than blinking out of the bar mid-song.
 
-## The grace window
+## The Grace Window
 
 The bar starts about ten seconds before WiFi associates, so the first poll of
 every boot fails. Rendering that is a lie with a red badge on it.
@@ -254,9 +230,10 @@ at track start, so entry age and playback position advance together until
 something disturbs one of them.
 
 There is no field in this API that separates an extrapolated position from a
-measured one. So `confirmed` means one thing only: the client was asked and said
-yes. A session with no controller is never confirmed, and its row says why the
-displayed state may be wrong rather than only why its buttons are dead.
+measured one. So a **Confirmed Session** (`confirmed: true`) means one thing
+only: its **Controller** was asked and confirmed an active audio player. Any
+other session is an **Extrapolated Session**, and its row explains why the
+displayed state may be stale rather than only why its buttons are disabled.
 
 ### Client behaviour differs, and it is worth knowing which you have
 
@@ -288,14 +265,15 @@ more likely than a poll to be followed from outside the house.
 
 ## Starring
 
-The heart is Subsonic `star`/`unstar` — the same flag Navidrome's own web UI
-shows and `getStarred2` reports, so a track favourited here appears everywhere
-else. It is deliberately *not* the "Favourites playlist" approach used by the
-cliamp hook: two divergent notions of favourite is worse than one.
+The heart toggles a track's **Star** via Subsonic `star`/`unstar` — the same
+flag Navidrome's own web UI shows and `getStarred2` reports, so a starred track
+appears everywhere else. It is deliberately *not* the "Favourites playlist"
+approach used by the cliamp hook: two divergent notions of starred tracks is
+worse than one.
 
-**The heart is enabled even for sessions that cannot be controlled.** Starring
-is server-side library metadata, not playback, so a track playing on a phone can
-be favourited even though nothing can pause it.
+**The heart is enabled even for Sessions without a Controller.** A **Star** is
+server-side library metadata, not playback, so a track playing on a phone can
+be starred even though nothing can pause it.
 
 ### Knowing whether a track is already starred
 
