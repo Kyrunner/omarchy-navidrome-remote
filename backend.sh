@@ -26,7 +26,7 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CFG="${OMARCHY_NAVIDROME_CONFIG:-$HOME/.config/omarchy-navidrome/config.json}"
 
-[ -r "$CFG" ] || { printf '{"ok":false,"error":"not configured","sessions":[],"endpoint":null}\n'; exit 1; }
+[ -r "$CFG" ] || { printf '{"ok":false,"error":"not configured","permanent":true,"sessions":[],"endpoint":null}\n'; exit 1; }
 
 # Credentials are passed to the helpers through the config file path rather than
 # argv, so they never appear in `ps` for every other user on the box.

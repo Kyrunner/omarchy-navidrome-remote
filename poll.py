@@ -35,9 +35,17 @@ STARRED_FAIL_TTL_SEC = 30
 STARRED_CACHE_MAX = subsonic.STARRED_CACHE_MAX
 
 
-def die(msg):
+def die(msg, *, permanent=False):
     clean = subsonic.clean_str(str(msg), 160) or "error"
-    print(json.dumps({"ok": False, "error": clean, "sessions": [], "endpoint": None}))
+    print(
+        json.dumps({
+            "ok": False,
+            "error": clean,
+            "permanent": bool(permanent),
+            "sessions": [],
+            "endpoint": None,
+        })
+    )
     sys.exit(1)
 
 
@@ -104,16 +112,16 @@ def main():
     try:
         cfg = subsonic.load_config()
     except FileNotFoundError:
-        die("not configured")
+        die("not configured", permanent=True)
     except ValueError as e:
-        die(str(e) or "bad config")
+        die(str(e) or "bad config", permanent=True)
 
     try:
         which, base, _timeout, body = subsonic.pick_endpoint(cfg, deadline=deadline)
     except subsonic.AuthError:
-        die("auth failed")
+        die("auth failed", permanent=True)
     except subsonic.EndpointRefused as e:
-        die(str(e))
+        die(str(e), permanent=True)
     except subsonic.TooLarge:
         die("response too large")
     except TimeoutError:

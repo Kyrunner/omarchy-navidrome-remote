@@ -133,11 +133,11 @@ every boot fails. Rendering that is a lie with a red badge on it.
 holds the rule, and it is uniform — there is no startup special case. **A
 transient failure is silent until it has lasted 45 seconds of continuous
 failing**, while non-transient errors (`not configured`, `bad config`,
-security-policy refusals, and `auth failed`) trigger an immediate **Fault** via
-`Readiness.js` (`isImmediateFault`). Inside the **Grace Window**, polls retry at
-5s (20s on the **Public Endpoint**, as above), and one success anywhere in that
-window resets the clock. So a boot is quiet, a blip is quiet, and a genuinely
-dead server still speaks up within a minute or so.
+security-policy refusals, and `auth failed`) set `permanent: true` in the
+backend JSON and trigger an immediate **Fault**. Inside the **Grace Window**,
+polls retry at 5s (20s on the **Public Endpoint**, as above), and one success
+anywhere in that window resets the clock. So a boot is quiet, a blip is quiet,
+and a genuinely dead server still speaks up within a minute or so.
 
 That 45s is real elapsed time, accumulated one poll at a time with each interval
 sanity-checked against the delay actually scheduled. It has to be:
@@ -286,12 +286,13 @@ known-starred track.
 Calling `getSong` on every poll would double the widget's request rate for one
 boolean, so results are cached per song id with a 30s TTL: fresh enough to
 notice a track starred from the web UI, cheap enough to be a rounding error.
-`star.py` writes the new value into that cache immediately, so the heart flips
-on the next poll rather than waiting out a staleness window it just invalidated.
+`star.py` writes the new value into that cache immediately, so the **Star**
+button flips on the next poll rather than waiting out a staleness window it just
+invalidated.
 
 If the `getSong` lookup fails, the last known value is kept rather than
-defaulting to unstarred — a hollow heart that silently unstars on click is worse
-than one that briefly reads stale.
+defaulting to unstarred — an unstarred button that silently unstars on click is
+worse than one that briefly reads stale.
 
 ## Control actions
 

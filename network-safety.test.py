@@ -2068,6 +2068,83 @@ class FailoverStateAndDataCaps(unittest.TestCase):
             srv.server_close()
             th.join(timeout=2)
 
+    def test_poll_marks_permanent_vs_transient_faults(self):
+        """Config, policy, and auth failures emit permanent=True; transient server/network failures emit permanent=False."""
+        def run_poll(env=None):
+            p = subprocess.run(
+                ["bash", os.path.join(HERE, "backend.sh")],
+                env=env or os.environ.copy(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            return json.loads(p.stdout)
+
+        # 1. Missing config via backend.sh fast-fail
+        env_missing = os.environ.copy()
+        env_missing["OMARCHY_NAVIDROME_CONFIG"] = os.path.join(TMP.name, "missing-config.json")
+        d = run_poll(env=env_missing)
+        self.assertEqual(d["error"], "not configured")
+        self.assertIs(d["permanent"], True)
+
+        # 2. Corrupt JSON config
+        with open(subsonic.CONFIG, "w") as f:
+            f.write("{not json")
+        d = run_poll()
+        self.assertEqual(d["error"], "bad config")
+        self.assertIs(d["permanent"], True)
+
+        # 3. Malformed URL ("not a valid url") and disallowed plain HTTP URL
+        write_config(url="http://[::1")
+        d = run_poll()
+        self.assertIn("not a valid url", d["error"])
+        self.assertIs(d["permanent"], True)
+
+        write_config(url="http://10.0.0.50:4533")
+        d = run_poll()
+        self.assertIn("must be https", d["error"])
+        self.assertIs(d["permanent"], True)
+
+        # 4. Subsonic auth failure (code 40)
+        if os.path.exists(subsonic.ENDPOINT_FILE):
+            os.unlink(subsonic.ENDPOINT_FILE)
+        write_config(url=BASE)
+        Handler.routes["/rest/getNowPlaying"] = (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({
+                "subsonic-response": {
+                    "status": "failed",
+                    "error": {"code": 40, "message": "Wrong username or password"},
+                }
+            }).encode(),
+        )
+        d = run_poll()
+        self.assertEqual(d["error"], "auth failed")
+        self.assertIs(d["permanent"], True)
+
+        # 5. Transient invalid server response (e.g. proxy/restart unexpected JSON shape)
+        Handler.routes["/rest/getNowPlaying"] = (
+            200,
+            {"Content-Type": "application/json"},
+            b"{}",
+        )
+        d = run_poll()
+        self.assertEqual(d["error"], "invalid server response")
+        self.assertIs(d["permanent"], False)
+
+        # 6. Transient unreachable host (closed loopback port)
+        dead = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dead.bind(("127.0.0.1", 0))
+        dead_port = dead.getsockname()[1]
+        dead.close()
+        if os.path.exists(subsonic.ENDPOINT_FILE):
+            os.unlink(subsonic.ENDPOINT_FILE)
+        write_config(url=f"http://127.0.0.1:{dead_port}")
+        d = run_poll()
+        self.assertEqual(d["error"], "unreachable")
+        self.assertIs(d["permanent"], False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

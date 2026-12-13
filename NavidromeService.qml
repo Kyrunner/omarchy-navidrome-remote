@@ -2,7 +2,6 @@
 // Knows nothing about how any of it is drawn.
 import QtQuick
 import Quickshell.Io
-import "Readiness.js" as ReadinessLogic
 
 Item {
   id: svc
@@ -16,16 +15,16 @@ Item {
   // ---- state the panel reads ----
   property bool ok: false
   property string error: "starting"
+  property bool permanentFault: false
   property string endpoint: ""        // "lan" | "public"
   property var sessions: []
   property bool stale: false
 
-  // True only once a failure has persisted past the Grace Window, or when the
-  // problem is a configuration, policy, or credential fault, which is never
-  // transient. Panels render errors from this, not from !ok, so a cold boot
+  // True only once a transient failure has persisted past the Grace Window, or
+  // when the backend marks a configuration, policy, or credential error as
+  // permanent. Panels render errors from this, not from !ok, so a cold boot
   // stays quiet.
-  readonly property bool faulted: readiness.faulted
-                                  || (!svc.ok && ReadinessLogic.isImmediateFault(svc.error))
+  readonly property bool faulted: readiness.faulted || (!svc.ok && svc.permanentFault)
 
   // Seconds since the last authoritative poll. The panel adds this to a
   // session's position so the progress bar creeps every second instead of
@@ -72,6 +71,7 @@ Item {
     if (raw === "") {
       svc.stale = svc.count > 0
       svc.ok = false
+      svc.permanentFault = false
       svc.error = timedOut ? "timed out" : "no output"
       readiness.failed()
       return
@@ -84,16 +84,19 @@ Item {
         var nextSessions = Array.isArray(d.sessions) ? d.sessions : []
         svc.sessions = nextSessions
         svc.endpoint = d.endpoint ? String(d.endpoint) : ""
+        svc.permanentFault = false
         svc.stale = false
         svc.tick = 0
         readiness.succeeded()
         svc.queueMissingCovers(nextSessions)
       } else {
+        svc.permanentFault = !!d.permanent
         svc.stale = svc.count > 0
         readiness.failed()
       }
     } catch (e) {
       svc.ok = false
+      svc.permanentFault = false
       svc.error = "unparseable"
       svc.stale = svc.count > 0
       readiness.failed()

@@ -145,24 +145,4 @@ wdSim.fail(18000)
 assert.equal(wdSim.state.faulted, true)
 assert.equal(wdSim.now - wdFrom, 46000)
 
-// ---- immediate fault classification -------------------------------------
-// Auth, config, and security-policy errors are non-transient and bypass the
-// 45s Grace Window immediately. Transient network errors stay quiet until the
-// Grace Window expires.
-assert.equal(R.isImmediateFault("auth failed"), true)
-assert.equal(R.isImmediateFault("not configured"), true)
-assert.equal(R.isImmediateFault("bad config"), true)
-assert.equal(R.isImmediateFault("url must be https unless it is a loopback address"), true)
-assert.equal(R.isImmediateFault("url must not include credentials in the url"), true)
-assert.equal(R.isImmediateFault("proxy is not allowed"), true)
-assert.equal(R.isImmediateFault("url has an invalid port"), true)
-assert.equal(R.isImmediateFault("refused unsafe redirect"), true)
-assert.equal(R.isImmediateFault("unreachable"), false)
-assert.equal(R.isImmediateFault("timed out"), false)
-assert.equal(R.isImmediateFault("no output"), false)
-assert.equal(R.isImmediateFault("unparseable"), false)
-assert.equal(R.isImmediateFault("starting"), false)
-assert.equal(R.isImmediateFault(""), false)
-assert.equal(R.isImmediateFault(null), false)
-
 console.log("Readiness: all assertions passed")

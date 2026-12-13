@@ -9,6 +9,6 @@ Display is driven universally by Navidrome's `getNowPlaying` feed across every *
 
 ## Consequences
 
-- Each **Controller** must bind to a unique normalized **Player** name; duplicate names fail closed in both polling and control so a command can never target a different device than the one displayed.
+- Each **Controller** must bind to a unique normalized **Player** name; duplicate names fail closed in both polling and control so a command can never target a different **Player** than the one displayed.
 - Kodi liveness and transport checks target only an active `audio` player so non-audio playback (video or pictures) never confirms a stale music **Session** or gets interrupted by music buttons.
 - When a **Controller** is temporarily unreachable during a poll, the **Session** stays visible as an **Extrapolated Session** rather than vanishing on a network blip; when a **Player** has no **Controller**, buttons are disabled with an explicit explanation while server-side **Star** actions remain enabled.
