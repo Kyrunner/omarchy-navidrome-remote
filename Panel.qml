@@ -142,7 +142,7 @@ Panel {
     }
     dimmed: nd.ok && !nd.anyPlaying
     tooltipText: "Navidrome: " + nd.barSummary
-                 + (nd.endpoint === "public" ? " (remote)" : "")
+                 + (nd.endpoint === "public" ? " (public)" : "")
                  + (nd.stale ? " (showing last known)" : "")
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) nd.refresh()
@@ -195,13 +195,13 @@ Panel {
               font.pixelSize: Style.font.title
               font.bold: true
             }
-            // Worth surfacing: on the public endpoint the poll is slower and
-            // LAN-only clients cannot be controlled, so the UI should say where
-            // it is talking rather than leave that a mystery.
+            // Worth surfacing: on the Public Endpoint the poll is slower and
+            // LAN-only Controllers cannot be reached, so the UI should say
+            // which endpoint is active rather than leave that a mystery.
             Text {
               textFormat: Text.PlainText
               visible: nd.endpoint === "public"
-              text: "remote"
+              text: "public"
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption

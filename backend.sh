@@ -17,9 +17,10 @@
 #   {"url":"https://navidrome.lan:4533","public_url":"https://navidrome.example.com",
 #    "user":"...","password":"...",
 #    "controllers":[{"player":"KodiNavidrome","type":"kodi",
-#                    "url":"http://192.168.50.20:8080","user":"...","password":"..."}]}
+#                    "url":"https://kodi.lan:8443","user":"...","password":"..."}]}
 # public_url must be https; url may be http only for a loopback address;
-# Kodi controller url may be http only for loopback or RFC 1918 / ULA addresses.
+# credentialed Kodi controllers must be https unless loopback, and
+# unauthenticated Kodi controllers may be http only for loopback or RFC 1918 / ULA.
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

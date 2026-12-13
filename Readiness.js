@@ -72,6 +72,36 @@ function decide(state, event, nowMs, config) {
   }
 }
 
+var IMMEDIATE_FAULT_EXACT = [
+  "auth failed",
+  "not configured",
+  "bad config"
+]
+
+var IMMEDIATE_FAULT_SUBSTRINGS = [
+  "must be https",
+  "must not include",
+  "not allowed",
+  "invalid",
+  "not a valid url",
+  "refused"
+]
+
+function isImmediateFault(error) {
+  if (typeof error !== "string" || error === "") return false
+  for (var i = 0; i < IMMEDIATE_FAULT_EXACT.length; i++) {
+    if (error === IMMEDIATE_FAULT_EXACT[i]) return true
+  }
+  for (var j = 0; j < IMMEDIATE_FAULT_SUBSTRINGS.length; j++) {
+    if (error.indexOf(IMMEDIATE_FAULT_SUBSTRINGS[j]) >= 0) return true
+  }
+  return false
+}
+
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { initialState: initialState, decide: decide }
+  module.exports = {
+    initialState: initialState,
+    decide: decide,
+    isImmediateFault: isImmediateFault
+  }
 }

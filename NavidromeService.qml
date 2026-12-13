@@ -2,6 +2,7 @@
 // Knows nothing about how any of it is drawn.
 import QtQuick
 import Quickshell.Io
+import "Readiness.js" as ReadinessLogic
 
 Item {
   id: svc
@@ -19,17 +20,12 @@ Item {
   property var sessions: []
   property bool stale: false
 
-  // True only once a failure has persisted past the grace window, or when the
-  // problem is a configuration/policy one, which is never transient. Panels
-  // render errors from this, not from !ok, so a cold boot stays quiet.
+  // True only once a failure has persisted past the Grace Window, or when the
+  // problem is a configuration, policy, or credential fault, which is never
+  // transient. Panels render errors from this, not from !ok, so a cold boot
+  // stays quiet.
   readonly property bool faulted: readiness.faulted
-                                  || svc.error === "not configured"
-                                  || svc.error === "bad config"
-                                  || svc.error.indexOf("must be https") >= 0
-                                  || svc.error.indexOf("must not include") >= 0
-                                  || svc.error.indexOf("not allowed") >= 0
-                                  || svc.error.indexOf("invalid") >= 0
-                                  || svc.error.indexOf("refused") >= 0
+                                  || (!svc.ok && ReadinessLogic.isImmediateFault(svc.error))
 
   // Seconds since the last authoritative poll. The panel adds this to a
   // session's position so the progress bar creeps every second instead of
