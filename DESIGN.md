@@ -68,9 +68,9 @@ for the rationale).
   limited to loopback for credentials and to loopback / RFC 1918 / IPv6 ULA for
   unauthenticated Kodi **Controllers**.
 - **LAN-only controller guard:** Plain-HTTP and private-IP **Controllers** are
-  never probed or commanded during the **Public Sticky Window**, and
-  `control.py` verifies live **LAN Endpoint** reachability via `ping` before
-  issuing commands.
+  never probed or commanded while on the **Public Endpoint**, and `control.py`
+  verifies live **LAN Endpoint** reachability via `ping` before issuing
+  commands.
 - **No auth failover:** Bad credentials never fail over to the **Public Endpoint**.
 
 ## Controllability, and telling apart two different failures
@@ -83,7 +83,7 @@ distinct messages:
 |-----------|---------|---------|
 | **Player** matches a unique **Controller**, **LAN Endpoint** in use | enabled | — |
 | **Player** has no **Controller** (phone, tablet) | disabled | "No remote control for `<player>`" |
-| **Player** has a **Controller** during the **Public Sticky Window** | disabled | "`<player>` is LAN-only — not reachable from here" |
+| **Player** has a LAN-only **Controller**, **Public Endpoint** in use | disabled | "`<player>` is LAN-only — not reachable from here" |
 | Multiple **Controllers** share the normalized **Player** name | disabled | "Multiple controllers configured for `<player>` — player names must be unique" |
 
 The third row is inferred from the active endpoint rather than probed. Both
@@ -117,7 +117,7 @@ re-validated on read, and the cache is pruned oldest-first at 100 files / 32 MiB
 | More than one session | vinyl icon + count badge |
 | Failing < 45s, nothing known yet | hidden — the boot case, before the first poll lands |
 | Failing < 45s, **Sessions** known | unchanged: **Stale Snapshot**, unmarked — only the hover tooltip flags it as stale |
-| not configured / unreachable / auth failed (**Fault**) | dimmed icon + red `!` |
+| Transient failure ≥ 45s (`unreachable`, `timed out`), or immediate **Fault** (`not configured`, `bad config`, policy error, `auth failed`) | dimmed icon + red `!` |
 
 A **Fault** keeps its width instead of collapsing, so "broken" and "nothing playing"
 never look the same. The **Grace Window** hides only when there is nothing to
@@ -130,11 +130,14 @@ The bar starts about ten seconds before WiFi associates, so the first poll of
 every boot fails. Rendering that is a lie with a red badge on it.
 
 `Readiness.qml` (logic in `Readiness.js`, tested with `node Readiness.test.js`)
-holds the rule, and it is uniform — there is no startup special case. **A failure
-is silent until it has lasted 45 seconds of continuous failing.** It retries at
-5s meanwhile (20s on the public endpoint, as above), and one success anywhere in
-that window resets the clock. So a boot is quiet, a blip is quiet, and a
-genuinely dead server still speaks up within a minute or so.
+holds the rule, and it is uniform — there is no startup special case. **A
+transient failure is silent until it has lasted 45 seconds of continuous
+failing**, while non-transient errors (`not configured`, `bad config`,
+security-policy refusals, and `auth failed`) trigger an immediate **Fault** via
+`Readiness.js` (`isImmediateFault`). Inside the **Grace Window**, polls retry at
+5s (20s on the **Public Endpoint**, as above), and one success anywhere in that
+window resets the clock. So a boot is quiet, a blip is quiet, and a genuinely
+dead server still speaks up within a minute or so.
 
 That 45s is real elapsed time, accumulated one poll at a time with each interval
 sanity-checked against the delay actually scheduled. It has to be:
@@ -155,36 +158,37 @@ the tick, so drift cannot accumulate past one interval.
 ## Knowing when playback has actually stopped
 
 `getNowPlaying` is a registry of recently **reported** playback, and Navidrome
-**extrapolates** position from the last report plus elapsed time. Stop a client
-and the entry keeps reading `state: playing` with a position that climbs on
-forever, until it ages out. Observed directly: Kodi returning
+**extrapolates** position from the last report plus elapsed time. Stop a
+**Player** and the entry keeps reading `state: playing` with a position that
+climbs on forever, until it ages out. Observed directly: Kodi returning
 `Player.GetActivePlayers: []` while Navidrome still reported
 `state='playing', minutesAgo=4` with `positionMs` advancing 265411 → 271421 over
 six seconds.
 
-The server does not know playback ended. Only the client does. So each poll asks
-the client:
+The server does not know playback ended. Only the **Controller** does. So each
+poll asks the **Controller** (see
+[ADR 0002](./docs/adr/0002-direct-controller-liveness-and-transport-split.md)):
 
-| Client answer | Session |
-|---------------|---------|
-| `Player.GetActivePlayers` includes an `audio` player | live, shown |
+| **Controller** answer | **Session** |
+|-----------------------|-------------|
+| `Player.GetActivePlayers` includes an `audio` player | **Confirmed Session**, shown |
 | no active `audio` player (empty, or only video/picture) | dropped — music playback has stopped |
-| unreachable (Kodi off, network blip) | *unknown*, see below |
+| unreachable (Kodi off, network blip) | **Extrapolated Session**, see below |
 
 Unreachable must not be read as "stopped", or a momentary blip would make a live
-session vanish from the bar. For unknown — and for clients with no controller at
-all, like a phone — the fallback is the one thing the server data can still
-prove: a position extrapolated more than 15s past the end of the track is a
-leftover entry, not playback.
+**Session** vanish from the bar. For unreachable **Controllers** — and for
+**Players** with no **Controller** at all, like a phone — the fallback is the
+one thing the server data can still prove: a position extrapolated more than 15s
+past the end of the track is a leftover entry, not playback.
 
-The liveness check costs one extra JSON-RPC per poll per controllable session,
+The liveness check costs one extra JSON-RPC per poll per controllable **Session**,
 on a 2s timeout so a sleeping Kodi cannot stall the widget. Measured poll time
 with the check in place: 0.23s.
 
 ### The uncontrollable case is weaker, and that is genuinely not fixable here
 
 A phone has no API to ask. What Navidrome actually does, observed over a 5-minute
-capture of a `play:Sub` session on iOS:
+capture of a `play:Sub` **Session** on iOS:
 
 ```
  108s  state='playing'  minutesAgo=3  pos=189967  dur=192
@@ -195,7 +199,7 @@ capture of a `play:Sub` session on iOS:
 
 Two behaviours combine badly:
 
-1. **The client reports once, at track start.** `minutesAgo` climbed 1 → 3 and
+1. **The Player reports once, at track start.** `minutesAgo` climbed 1 → 3 and
    never reset. Pause and resume were never reported at all — `state` stayed
    `playing` throughout.
 2. **Navidrome caps the extrapolated position at the track duration, then
@@ -203,30 +207,27 @@ Two behaviours combine badly:
    plugin's.
 
 So **resuming a paused track cannot bring the widget back**: once the entry is
-gone, the fact that playback resumed exists only on the phone. The client never
-tells the server, so the server cannot tell the widget. Skipping to the next
-track works only because a new track triggers the client's one report.
+gone, the fact that playback resumed exists only on the phone. The **Player**
+never tells the server, so the server cannot tell the widget. Skipping to the
+next track works only because a new track triggers the **Player**'s one report.
 
-The `position > duration + 15s` fallback below therefore almost never fires
-against Navidrome, which caps position at exactly the duration. It is retained
-as a guard for servers that extrapolate without capping, not as the mechanism
-that makes this work.
-
-Tightening this by treating a rising `minutesAgo` as "stopped" was considered and
-rejected: Subsonic clients differ wildly in how often they re-report, some only
-at track start, and a widget that hides while music is still playing is a worse
-failure than a row that lingers briefly after it stops.
+The `position > duration + 15s` fallback therefore almost never fires against
+Navidrome, which caps position at exactly the duration. It is retained as a
+guard for servers that extrapolate without capping, not as the mechanism that
+makes this work (see
+[ADR 0002](./docs/adr/0002-direct-controller-liveness-and-transport-split.md)
+for why rising `minutesAgo` is never treated as "stopped").
 
 ### What `minutesAgo` is not
 
-It looks like the age of the last client report. It is not — it is the age of the
-*entry*, a plain minute counter from when Navidrome created it.
+It looks like the age of the last **Player** report. It is not — it is the age
+of the *entry*, a plain minute counter from when Navidrome created it.
 
 Measured over 81 samples across four minutes, it went `0 → 1 → 2 → 3 → 4`,
 incrementing every 60s and never once resetting — including straight through a
 resume where `positionMs` dropped from 84403 to 1900. Early on it appears to
-track `floor(positionMs / 60000)`, but that is coincidence: these clients report
-at track start, so entry age and playback position advance together until
+track `floor(positionMs / 60000)`, but that is coincidence: these **Players**
+report at track start, so entry age and playback position advance together until
 something disturbs one of them.
 
 There is no field in this API that separates an extrapolated position from a
@@ -235,7 +236,7 @@ only: its **Controller** was asked and confirmed an active audio player. Any
 other session is an **Extrapolated Session**, and its row explains why the
 displayed state may be stale rather than only why its buttons are disabled.
 
-### Client behaviour differs, and it is worth knowing which you have
+### Player behaviour differs, and it is worth knowing which you have
 
 | | `play:Sub` (iOS) | Amperfy (iOS) | Kodi |
 |---|---|---|---|
@@ -265,15 +266,15 @@ more likely than a poll to be followed from outside the house.
 
 ## Starring
 
-The heart toggles a track's **Star** via Subsonic `star`/`unstar` — the same
-flag Navidrome's own web UI shows and `getStarred2` reports, so a starred track
-appears everywhere else. It is deliberately *not* the "Favourites playlist"
-approach used by the cliamp hook: two divergent notions of starred tracks is
-worse than one.
+The **Star** button toggles a track's **Star** via Subsonic `star`/`unstar` —
+the same flag Navidrome's own web UI shows and `getStarred2` reports, so a
+starred track appears everywhere else. It is deliberately *not* the "Favourites
+playlist" approach used by the cliamp hook: two divergent notions of starred
+tracks is worse than one.
 
-**The heart is enabled even for Sessions without a Controller.** A **Star** is
-server-side library metadata, not playback, so a track playing on a phone can
-be starred even though nothing can pause it.
+**The Star button is enabled even for Sessions without a Controller.** A
+**Star** is server-side library metadata, not playback, so a track playing on a
+phone can be starred even though nothing can pause it.
 
 ### Knowing whether a track is already starred
 

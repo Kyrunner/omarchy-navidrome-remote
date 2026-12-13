@@ -11,4 +11,4 @@ Polls always try the **LAN Endpoint** first and fall back to the **Public Endpoi
 
 - Bad credentials (`AuthError`) never trigger failover to the **Public Endpoint**, preventing a misconfigured password from tripping public rate-limit bans.
 - Non-loopback Subsonic endpoints and non-loopback credentialed Kodi **Controllers** require verified HTTPS; plain HTTP is restricted strictly to loopback for credentials and to loopback/RFC 1918/ULA for unauthenticated Kodi **Controllers**.
-- Plain-HTTP and private-IP **Controllers** are never probed or commanded during the **Public Sticky Window**, and transport commands verify live **LAN Endpoint** reachability before sending requests so a **Stale Snapshot** after a network switch cannot leak credentials to a reused private IP.
+- Plain-HTTP and private-IP **Controllers** are never probed or commanded while on the **Public Endpoint** (whether on initial fallback, in a **Public Sticky Window**, or in a public-only configuration), and transport commands verify live **LAN Endpoint** reachability before sending requests so a **Stale Snapshot** after a network switch cannot leak credentials to a reused private IP.

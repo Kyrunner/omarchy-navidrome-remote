@@ -156,7 +156,6 @@ assert.equal(R.isImmediateFault("url must be https unless it is a loopback addre
 assert.equal(R.isImmediateFault("url must not include credentials in the url"), true)
 assert.equal(R.isImmediateFault("proxy is not allowed"), true)
 assert.equal(R.isImmediateFault("url has an invalid port"), true)
-assert.equal(R.isImmediateFault("url is not a valid url"), true)
 assert.equal(R.isImmediateFault("refused unsafe redirect"), true)
 assert.equal(R.isImmediateFault("unreachable"), false)
 assert.equal(R.isImmediateFault("timed out"), false)

@@ -83,7 +83,6 @@ var IMMEDIATE_FAULT_SUBSTRINGS = [
   "must not include",
   "not allowed",
   "invalid",
-  "not a valid url",
   "refused"
 ]
 

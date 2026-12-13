@@ -15,8 +15,8 @@ A named playback app reported by Navidrome (such as `KodiNavidrome` or `play:Sub
 _Avoid_: Client, device, app
 
 **Controller**:
-A configured remote-control adapter bound to a single unique **Player** that can verify live audio playback and execute transport commands.
-_Avoid_: Remote, playback client, adapter
+A configured playback-control integration bound to a single unique **Player** (currently Kodi) that can verify live audio playback and execute transport commands.
+_Avoid_: Remote, adapter, playback client, device
 
 **Confirmed Session**:
 A **Session** whose **Controller** directly verified an active audio player during the latest poll.
@@ -27,7 +27,7 @@ A **Session** whose progress and play state rely solely on Navidrome's server-si
 _Avoid_: Unconfirmed session, guessed session
 
 **Star**:
-A track's server-side Subsonic favourite flag shared across Navidrome interfaces, distinct from playlists and available even when a **Session** has no **Controller**.
+A track's server-side Subsonic star flag shared across Navidrome interfaces, distinct from playlists and available even when a **Session** has no **Controller**.
 _Avoid_: Favourite, heart, playlist favourite
 
 ### Routing & Connectivity
@@ -47,7 +47,7 @@ _Avoid_: Fallback cache, sticky timeout
 ### Health & Failures
 
 **Grace Window**:
-The consecutive-failure period during which transient poll errors stay silent so startup and brief network blips do not alarm the bar.
+The consecutive-failure period during which transient poll failures stay silent so startup and brief network blips do not alarm the bar.
 _Avoid_: Startup grace, retry delay
 
 **Stale Snapshot**:

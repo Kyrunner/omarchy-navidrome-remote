@@ -4,7 +4,7 @@ Display is driven universally by Navidrome's `getNowPlaying` feed across every *
 
 ## Considered Options
 
-- **Navidrome-only polling (no direct Controller queries):** Avoids per-client adapter configuration and extra LAN requests, but leaves no way to control playback and allows stopped sessions to linger until Navidrome ages them out.
+- **Navidrome-only polling (no direct Controller queries):** Avoids per-**Player** **Controller** configuration and extra LAN requests, but leaves no way to control playback and allows stopped sessions to linger until Navidrome ages them out.
 - **Infer "stopped" from rising `minutesAgo`:** Rejected because `minutesAgo` is entry age rather than report freshness (measured over multi-minute captures without resetting on resume), and track-start-only **Players** like `play:Sub` would falsely vanish while music is still playing.
 
 ## Consequences
